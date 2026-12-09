@@ -1,0 +1,360 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/client-go/rest"
+	"oc-lite/internal/demo"
+	"oc-lite/internal/kube"
+)
+
+func setupTestAPI(t *testing.T) (*httptest.Server, *demo.Environment, *kube.Manager) {
+	t.Helper()
+	// Use a nonexistent kubeconfig path so local machine files do not affect tests.
+	mgr := kube.NewManager("/tmp/oc-lite-nonexistent-kubeconfig-test")
+	env := demo.Setup(mgr)
+	srv := NewServer(mgr, nil, true)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		env.Close()
+	})
+	return ts, env, mgr
+}
+
+func TestAPIContextsAndNoTokenLeak(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	resp, err := http.Get(ts.URL + "/api/contexts")
+	if err != nil {
+		t.Fatalf("GET /api/contexts: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	raw, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(raw), "demo-token-prod") || strings.Contains(string(raw), "demo-token-staging") {
+		t.Fatalf("contexts endpoint leaked bearer token: %s", string(raw))
+	}
+
+	var body struct {
+		Contexts       []kube.ContextSummary `json:"contexts"`
+		CurrentContext string                `json:"currentContext"`
+		DemoMode       bool                  `json:"demoMode"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("unmarshal contexts: %v", err)
+	}
+	if !body.DemoMode {
+		t.Fatal("expected demoMode = true")
+	}
+	if len(body.Contexts) != 2 {
+		t.Fatalf("got %d contexts, want 2", len(body.Contexts))
+	}
+	if body.CurrentContext != "ocp-prod-jakarta" {
+		t.Fatalf("currentContext = %q, want ocp-prod-jakarta", body.CurrentContext)
+	}
+}
+
+func TestAPINamespacesAndResources(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	// OpenShift projects API
+	resp, err := http.Get(ts.URL + "/api/namespaces?context=ocp-prod-jakarta")
+	if err != nil {
+		t.Fatalf("GET /api/namespaces: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var nsResp kube.NamespacesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&nsResp)
+	if !nsResp.IsOpenShift {
+		t.Fatal("expected IsOpenShift = true")
+	}
+	if len(nsResp.Items) != 3 {
+		t.Fatalf("got %d namespaces, want 3", len(nsResp.Items))
+	}
+
+	kinds := []string{"deployments", "deploymentconfigs", "pods", "secrets", "routes", "events"}
+	for _, kind := range kinds {
+		r, err := http.Get(ts.URL + "/api/resources/" + kind + "?context=ocp-prod-jakarta&namespace=payments-prod")
+		if err != nil {
+			t.Fatalf("GET %s: %v", kind, err)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d: %s", kind, r.StatusCode, string(raw))
+		}
+		if kind == "secrets" && strings.Contains(string(raw), "Jkt!Prod9928#LedgerSecret") {
+			t.Fatalf("secrets list leaked decoded secret value!")
+		}
+		var listResp kube.ResourceListResponse
+		_ = json.Unmarshal(raw, &listResp)
+		if !listResp.Supported || len(listResp.Items) == 0 {
+			t.Fatalf("kind %s expected non-empty supported list, got %+v", kind, listResp)
+		}
+	}
+}
+
+func TestAPIYAMLAndDecodedSecret(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	// Default YAML excludes managedFields
+	resp, err := http.Get(ts.URL + "/api/yaml/deployments/payments-prod/payment-gateway?context=ocp-prod-jakarta")
+	if err != nil {
+		t.Fatalf("GET yaml: %v", err)
+	}
+	var yResp kube.YAMLResponse
+	_ = json.NewDecoder(resp.Body).Decode(&yResp)
+	resp.Body.Close()
+	if !strings.Contains(yResp.YAML, "kind: Deployment") || strings.Contains(yResp.YAML, "managedFields:") {
+		t.Fatalf("unexpected YAML output:\n%s", yResp.YAML)
+	}
+
+	// With managedFields=true
+	resp2, err := http.Get(ts.URL + "/api/yaml/deployments/payments-prod/payment-gateway?context=ocp-prod-jakarta&managedFields=true")
+	if err != nil {
+		t.Fatalf("GET yaml with managedFields: %v", err)
+	}
+	var yResp2 kube.YAMLResponse
+	_ = json.NewDecoder(resp2.Body).Decode(&yResp2)
+	resp2.Body.Close()
+	if !strings.Contains(yResp2.YAML, "managedFields:") {
+		t.Fatalf("expected managedFields in YAML when managedFields=true")
+	}
+
+	// Decoded secret
+	sResp, err := http.Get(ts.URL + "/api/secrets/payments-prod/payment-db-credentials/decoded?context=ocp-prod-jakarta")
+	if err != nil {
+		t.Fatalf("GET decoded secret: %v", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("decoded secret status = %d", sResp.StatusCode)
+	}
+	var sec kube.SecretDecodedResponse
+	_ = json.NewDecoder(sResp.Body).Decode(&sec)
+	foundPass := false
+	for _, entry := range sec.Entries {
+		if entry.Key == "DB_PASSWORD" && entry.Value == "Jkt!Prod9928#LedgerSecret" {
+			foundPass = true
+		}
+	}
+	if !foundPass {
+		t.Fatalf("decoded secret missing expected DB_PASSWORD value: %+v", sec.Entries)
+	}
+}
+
+func TestAPIRolloutRestartScaleDeleteAndLogs(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	// 1. Restart Deployment
+	postJSON := func(path string, payload any) *http.Response {
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		return r
+	}
+
+	r1 := postJSON("/api/actions/restart", map[string]any{
+		"context":   "ocp-prod-jakarta",
+		"kind":      "deployments",
+		"namespace": "payments-prod",
+		"name":      "payment-gateway",
+	})
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("restart deployment status = %d", r1.StatusCode)
+	}
+
+	// Verify restartedAt updated in Deployment YAML
+	yR, _ := http.Get(ts.URL + "/api/yaml/deployments/payments-prod/payment-gateway?context=ocp-prod-jakarta")
+	var yDep kube.YAMLResponse
+	_ = json.NewDecoder(yR.Body).Decode(&yDep)
+	yR.Body.Close()
+	if !strings.Contains(yDep.YAML, "kubectl.kubernetes.io/restartedAt") {
+		t.Fatalf("expected restartedAt annotation after restart")
+	}
+
+	// 2. Restart DeploymentConfig (instantiate -> latestVersion 14 -> 15)
+	r2 := postJSON("/api/actions/restart", map[string]any{
+		"context":   "ocp-prod-jakarta",
+		"kind":      "deploymentconfigs",
+		"namespace": "payments-prod",
+		"name":      "legacy-billing-dc",
+	})
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("restart dc status = %d", r2.StatusCode)
+	}
+	dcListResp, _ := http.Get(ts.URL + "/api/resources/deploymentconfigs?context=ocp-prod-jakarta&namespace=payments-prod")
+	rawDC, _ := io.ReadAll(dcListResp.Body)
+	dcListResp.Body.Close()
+	if !strings.Contains(string(rawDC), `"latestVersion":15`) {
+		t.Fatalf("expected DeploymentConfig latestVersion=15 after instantiate, got %s", string(rawDC))
+	}
+
+	// 3. Scale Deployment
+	r3 := postJSON("/api/actions/scale", map[string]any{
+		"context":   "ocp-prod-jakarta",
+		"kind":      "deployments",
+		"namespace": "payments-prod",
+		"name":      "payment-gateway",
+		"replicas":  5,
+	})
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusOK {
+		t.Fatalf("scale deployment status = %d", r3.StatusCode)
+	}
+	depListResp, _ := http.Get(ts.URL + "/api/resources/deployments?context=ocp-prod-jakarta&namespace=payments-prod")
+	rawDep, _ := io.ReadAll(depListResp.Body)
+	depListResp.Body.Close()
+	if !strings.Contains(string(rawDep), `"desiredReplicas":5`) {
+		t.Fatalf("expected desiredReplicas=5 after scale, got %s", string(rawDep))
+	}
+
+	// 4. Stream Pod Logs (non-follow SSE)
+	logResp, err := http.Get(ts.URL + "/api/pods/payments-prod/settlement-worker-64b8d9c5b-r2t7w/logs/stream?context=ocp-prod-jakarta&follow=false")
+	if err != nil {
+		t.Fatalf("GET pod logs: %v", err)
+	}
+	logRaw, _ := io.ReadAll(logResp.Body)
+	logResp.Body.Close()
+	logBody := string(logRaw)
+	if !strings.Contains(logBody, "event: log") || !strings.Contains(logBody, "Deadlock detected") || !strings.Contains(logBody, "event: done") {
+		t.Fatalf("unexpected SSE log output:\n%s", logBody)
+	}
+
+	// 5. Delete Pod
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/pods/payments-prod/notification-svc-8c7b6a5d9-z9p3q?context=ocp-prod-jakarta", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE pod: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete pod status = %d", delResp.StatusCode)
+	}
+}
+
+func TestAPILiveLogStreamingFollow(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/pods/payments-prod/settlement-worker-64b8d9c5b-r2t7w/logs/stream?context=ocp-prod-jakarta&follow=true", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET live logs: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	buf := make([]byte, 4096)
+	var collected strings.Builder
+	for !strings.Contains(collected.String(), "batch-041") {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			collected.Write(buf[:n])
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	out := collected.String()
+	for _, want := range []string{"Booting settlement-worker", "Deadlock detected", "Unhandled exception", "batch-041"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("live SSE stream missing %q; got:\n%s", want, out)
+		}
+	}
+}
+
+func TestAPIOCTokenCSRFAndSlashContextNames(t *testing.T) {
+	ts, env, mgr := setupTestAPI(t)
+
+	// 1. Add OC token via pasted `oc login` command
+	payload, _ := json.Marshal(map[string]any{
+		"name":       "Custom Token Session",
+		"rawCommand": "oc login --token=" + env.ProdTok + " --server=" + env.ProdURL + " --namespace=payments-prod",
+	})
+	resp, err := http.Post(ts.URL+"/api/contexts/oc-token", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST oc-token: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST oc-token status = %d: %s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), env.ProdTok) {
+		t.Fatalf("oc-token response leaked token!")
+	}
+
+	// 2. Reject cross-origin CSRF mutating request
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/actions/restart", bytes.NewReader([]byte(`{}`)))
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("CSRF req error: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cross-origin POST, got %d", csrfResp.StatusCode)
+	}
+
+	// 3. OpenShift context name with `/` and `:` works cleanly across endpoints
+	slashCtx := "payments-prod/api-ocp-local:6443/ops-user"
+	mgr.RegisterDemoContext(kube.ContextSummary{
+		ID:               slashCtx,
+		Name:             slashCtx,
+		Server:           env.ProdURL,
+		DefaultNamespace: "payments-prod",
+	}, &rest.Config{
+		Host:        env.ProdURL,
+		BearerToken: env.ProdTok,
+	})
+
+	qCtx := url.QueryEscape(slashCtx)
+	rNS, err := http.Get(ts.URL + "/api/namespaces?context=" + qCtx)
+	if err != nil {
+		t.Fatalf("GET namespaces with slash context: %v", err)
+	}
+	rNS.Body.Close()
+	if rNS.StatusCode != http.StatusOK {
+		t.Fatalf("slash context namespaces status = %d, want 200", rNS.StatusCode)
+	}
+
+	rDep, err := http.Get(ts.URL + "/api/resources/deployments?context=" + qCtx + "&namespace=payments-prod")
+	if err != nil {
+		t.Fatalf("GET deployments with slash context: %v", err)
+	}
+	rDep.Body.Close()
+	if rDep.StatusCode != http.StatusOK {
+		t.Fatalf("slash context deployments status = %d, want 200", rDep.StatusCode)
+	}
+}

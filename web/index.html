@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OC-Lite — OpenShift &amp; Kubernetes Operational UI</title>
+  <meta name="description" content="Lightweight local web console for OpenShift and Kubernetes operations: rollout restart, pod log streaming, YAML viewer, and decoded Secret inspector." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="sidebar-toggle-btn" class="icon-btn mobile-only" type="button" aria-label="Toggle navigation">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.2" stroke-dasharray="42 14" stroke-dashoffset="-6"/>
+              <circle cx="12" cy="12" r="3.5" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-name">OC-Lite</span>
+          <span id="env-badge" class="env-badge hidden">DEMO</span>
+        </div>
+
+        <div class="selector-group">
+          <label class="selector-field" for="context-select">
+            <span class="selector-label">Context</span>
+            <select id="context-select" aria-label="Cluster Context"></select>
+          </label>
+          <button id="remove-token-ctx-btn" class="icon-btn subtle hidden" type="button" title="Disconnect this ephemeral OC token session" aria-label="Disconnect OC token session">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+
+          <span class="divider-v" aria-hidden="true"></span>
+
+          <label class="selector-field" for="namespace-select">
+            <span class="selector-label">Project / NS</span>
+            <select id="namespace-select" aria-label="Project or Namespace"></select>
+          </label>
+
+          <form id="manual-ns-form" class="manual-ns-form hidden">
+            <input id="manual-ns-input" type="text" placeholder="Enter namespace..." aria-label="Manual namespace" />
+            <button type="submit" class="btn btn-sm btn-secondary">Go</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <label class="compact-select" for="auto-refresh-select" title="Auto refresh interval">
+          <span class="selector-label">Auto</span>
+          <select id="auto-refresh-select" aria-label="Auto refresh interval">
+            <option value="0">Off</option>
+            <option value="5">5s</option>
+            <option value="15" selected>15s</option>
+            <option value="30">30s</option>
+          </select>
+        </label>
+
+        <button id="refresh-btn" class="btn btn-secondary btn-sm" type="button" title="Refresh resources (R)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>Refresh</span>
+        </button>
+
+        <button id="reload-kubeconfig-btn" class="btn btn-secondary btn-sm" type="button" title="Reload ~/.kube/config (read-only)">
+          Reload Config
+        </button>
+
+        <button id="add-token-btn" class="btn btn-primary btn-sm" type="button">
+          + OC Token
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace Body -->
+    <div class="workspace">
+      <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+      <aside id="sidebar" class="sidebar" aria-label="Resource Navigation">
+        <nav class="nav-groups">
+          <div class="nav-group">
+            <div class="nav-group-label">Workloads</div>
+            <button class="nav-item active" data-kind="deployments" type="button">
+              <span class="nav-label">Deployments</span>
+              <span class="nav-count" data-count-for="deployments">0</span>
+            </button>
+            <button class="nav-item" data-kind="deploymentconfigs" type="button">
+              <span class="nav-label">DeploymentConfigs <span class="oc-tag">OC</span></span>
+              <span class="nav-count" data-count-for="deploymentconfigs">0</span>
+            </button>
+            <button class="nav-item" data-kind="statefulsets" type="button">
+              <span class="nav-label">StatefulSets</span>
+              <span class="nav-count" data-count-for="statefulsets">0</span>
+            </button>
+            <button class="nav-item" data-kind="daemonsets" type="button">
+              <span class="nav-label">DaemonSets</span>
+              <span class="nav-count" data-count-for="daemonsets">0</span>
+            </button>
+            <button class="nav-item" data-kind="pods" type="button">
+              <span class="nav-label">Pods</span>
+              <span class="nav-count" data-count-for="pods">0</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Configuration</div>
+            <button class="nav-item" data-kind="secrets" type="button">
+              <span class="nav-label">Secrets</span>
+              <span class="nav-count" data-count-for="secrets">0</span>
+            </button>
+            <button class="nav-item" data-kind="configmaps" type="button">
+              <span class="nav-label">ConfigMaps</span>
+              <span class="nav-count" data-count-for="configmaps">0</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Networking</div>
+            <button class="nav-item" data-kind="routes" type="button">
+              <span class="nav-label">Routes <span class="oc-tag">OC</span></span>
+              <span class="nav-count" data-count-for="routes">0</span>
+            </button>
+            <button class="nav-item" data-kind="services" type="button">
+              <span class="nav-label">Services</span>
+              <span class="nav-count" data-count-for="services">0</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Activity</div>
+            <button class="nav-item" data-kind="events" type="button">
+              <span class="nav-label">Events</span>
+              <span class="nav-count" data-count-for="events">0</span>
+            </button>
+          </div>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div id="context-meta" class="context-meta">
+            <div class="meta-line"><span class="meta-key">Server</span> <span id="meta-server" class="mono">—</span></div>
+            <div class="meta-line"><span class="meta-key">Source</span> <span id="meta-source">—</span></div>
+          </div>
+          <div class="shortcut-hints">
+            <span><kbd>/</kbd> Filter</span>
+            <span><kbd>R</kbd> Refresh</span>
+            <span><kbd>Esc</kbd> Close</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <!-- Contextual Token Expired / Error Banner -->
+        <section id="alert-banner" class="alert-banner hidden" role="alert">
+          <div class="alert-banner-body">
+            <strong id="alert-banner-title">OpenShift Session Expired (401 Unauthorized)</strong>
+            <p id="alert-banner-message">Your local OpenShift bearer token has expired. Re-authenticate using <code>oc login</code> in your terminal and click Reload Config, or paste a fresh login command.</p>
+          </div>
+          <div class="alert-banner-actions">
+            <button id="banner-reload-btn" class="btn btn-secondary btn-sm" type="button">Reload Config</button>
+            <button id="banner-token-btn" class="btn btn-primary btn-sm" type="button">Paste New OC Token</button>
+          </div>
+        </section>
+
+        <!-- View Header & Summary -->
+        <div class="view-header">
+          <div class="view-title-block">
+            <h1 id="view-title">Deployments</h1>
+            <div id="summary-strip" class="summary-strip"></div>
+          </div>
+
+          <div class="toolbar">
+            <div id="status-filter-pills" class="filter-pills hidden"></div>
+            <div class="search-box">
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+              <input id="resource-filter" type="search" placeholder="Filter by name, image, namespace... (/)" aria-label="Filter resources" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Resource Table Container -->
+        <section class="table-card" aria-live="polite">
+          <div id="table-container" class="table-scroll">
+            <table class="resource-table">
+              <thead id="resource-thead"></thead>
+              <tbody id="resource-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="empty-state" class="empty-state hidden">
+            <h2 id="empty-title">No resources found</h2>
+            <p id="empty-desc">Try switching projects or adjusting your filter.</p>
+            <div id="empty-actions" class="empty-actions"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-over Inspector Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="inspector-drawer" class="inspector-drawer hidden" aria-label="Resource Inspector" role="dialog" aria-modal="true">
+    <div class="drawer-header">
+      <div class="drawer-title-wrap">
+        <div class="drawer-eyebrow">
+          <span id="drawer-kind-badge" class="badge badge-neutral">DEPLOYMENT</span>
+          <span id="drawer-namespace" class="mono muted-text"></span>
+        </div>
+        <h2 id="drawer-title" class="drawer-title mono">resource-name</h2>
+      </div>
+
+      <div class="drawer-header-actions">
+        <div id="drawer-tabs" class="drawer-tabs"></div>
+        <button id="drawer-expand-btn" class="icon-btn" type="button" title="Toggle wide view" aria-label="Toggle wide view">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+        </button>
+        <button id="drawer-close-btn" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close drawer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Confirm Action Modal (Rollout Restart / Delete Pod) -->
+  <div id="confirm-modal-backdrop" class="modal-backdrop hidden">
+    <div id="confirm-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="modal-header">
+        <h2 id="confirm-modal-title">Confirm Action</h2>
+        <button id="confirm-close-btn" class="icon-btn" type="button" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-desc" class="modal-desc"></p>
+        <div class="confirm-target-box">
+          <div><span class="meta-key">Resource</span> <code id="confirm-target-name" class="mono"></code></div>
+          <div><span class="meta-key">Namespace</span> <code id="confirm-target-ns" class="mono"></code></div>
+          <div><span class="meta-key">Operation</span> <span id="confirm-target-op"></span></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="confirm-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="confirm-submit-btn" class="btn btn-primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scale Replicas Modal -->
+  <div id="scale-modal-backdrop" class="modal-backdrop hidden">
+    <div id="scale-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scale-modal-title">
+      <div class="modal-header">
+        <h2 id="scale-modal-title">Scale Replicas</h2>
+        <button id="scale-close-btn" class="icon-btn" type="button" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="confirm-target-box">
+          <div><span class="meta-key">Workload</span> <code id="scale-target-name" class="mono"></code></div>
+          <div><span class="meta-key">Namespace</span> <code id="scale-target-ns" class="mono"></code></div>
+        </div>
+        <div class="scale-control">
+          <label for="scale-replicas-input">Desired Replicas (0 – 100)</label>
+          <div class="stepper">
+            <button id="scale-dec-btn" class="btn btn-secondary" type="button" aria-label="Decrease replicas">−</button>
+            <input id="scale-replicas-input" type="number" min="0" max="100" value="1" />
+            <button id="scale-inc-btn" class="btn btn-secondary" type="button" aria-label="Increase replicas">+</button>
+          </div>
+          <p id="scale-summary-text" class="muted-text"></p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="scale-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="scale-submit-btn" class="btn btn-primary" type="button">Apply Scale</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Connect via OC Token Modal -->
+  <div id="token-modal-backdrop" class="modal-backdrop hidden">
+    <div id="token-modal" class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+      <div class="modal-header">
+        <h2 id="token-modal-title">Connect with Local OpenShift Token</h2>
+        <button id="token-close-btn" class="icon-btn" type="button" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="local-oc-import-box" class="local-oc-box hidden">
+          <div class="local-oc-info">
+            <strong>Local <code>oc</code> CLI session detected</strong>
+            <span id="local-oc-details" class="muted-text"></span>
+          </div>
+          <button id="import-local-oc-btn" class="btn btn-secondary btn-sm" type="button">Import Active Session</button>
+        </div>
+
+        <div class="modal-tabs" role="tablist">
+          <button id="tab-paste-cmd" class="modal-tab active" type="button" role="tab" aria-selected="true">Paste <code>oc login</code> Command</button>
+          <button id="tab-manual-token" class="modal-tab" type="button" role="tab" aria-selected="false">Manual Server &amp; Token</button>
+        </div>
+
+        <form id="token-form">
+          <div class="form-field">
+            <label for="oc-session-name">Session Label <span class="muted-text">(optional)</span></label>
+            <input id="oc-session-name" type="text" placeholder="e.g. ocp-prod-token" />
+          </div>
+
+          <div id="panel-paste-cmd">
+            <div class="form-field">
+              <label for="oc-login-paste">Command from OpenShift Web Console → Copy login command</label>
+              <textarea id="oc-login-paste" rows="3" placeholder="oc login --token=sha256~xxxxx --server=https://api.cluster.example.com:6443"></textarea>
+            </div>
+            <div id="paste-preview" class="paste-preview hidden">
+              <div><span class="meta-key">Server</span> <code id="preview-server" class="mono"></code></div>
+              <div><span class="meta-key">Token</span> <code id="preview-token" class="mono"></code></div>
+              <div><span class="meta-key">Namespace</span> <code id="preview-ns" class="mono"></code></div>
+            </div>
+          </div>
+
+          <div id="panel-manual-token" class="hidden">
+            <div class="form-field">
+              <label for="oc-manual-server">API Server URL</label>
+              <input id="oc-manual-server" type="url" placeholder="https://api.cluster.example.com:6443" />
+            </div>
+            <div class="form-field">
+              <label for="oc-manual-token">Bearer Token</label>
+              <input id="oc-manual-token" type="password" placeholder="sha256~..." autocomplete="off" />
+            </div>
+            <div class="form-field">
+              <label for="oc-manual-namespace">Default Project / Namespace <span class="muted-text">(optional)</span></label>
+              <input id="oc-manual-namespace" type="text" placeholder="e.g. my-project" />
+            </div>
+          </div>
+
+          <label class="checkbox-field">
+            <input id="oc-insecure-tls" type="checkbox" />
+            <span>Skip TLS certificate verification (<code>--insecure-skip-tls-verify</code> for self-signed clusters)</span>
+          </label>
+
+          <p id="token-form-error" class="form-error hidden"></p>
+
+          <p class="security-note">
+            Token is kept strictly in local backend memory for this process and is never written to <code>~/.kube/config</code> or returned to the browser.
+          </p>
+
+          <div class="modal-footer modal-footer-inline">
+            <button id="token-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="token-submit-btn" class="btn btn-primary" type="submit">Test &amp; Connect</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
