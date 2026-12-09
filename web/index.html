@@ -193,6 +193,17 @@
               <span class="nav-count" data-count-for="events">0</span>
             </button>
           </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Tools</div>
+            <button id="open-compare-btn" class="nav-item" type="button" title="Compare YAML, ConfigMaps, or Secret keys across clusters or namespaces">
+              <span class="nav-label">
+                <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+                Compare / Drift
+              </span>
+              <span class="oc-tag">DIFF</span>
+            </button>
+          </div>
         </nav>
 
         <div class="sidebar-footer">
@@ -458,6 +469,83 @@
       <div class="modal-footer">
         <button id="diff-cancel-btn" class="btn btn-secondary" type="button">Back to Editor</button>
         <button id="diff-apply-btn" class="btn btn-primary" type="button">Apply Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Resource Compare / Configuration Drift Modal -->
+  <div id="compare-modal-backdrop" class="modal-backdrop hidden">
+    <div id="compare-modal" class="modal compare-modal" role="dialog" aria-modal="true" aria-labelledby="compare-modal-title">
+      <div class="modal-header">
+        <div class="compare-header-left">
+          <h2 id="compare-modal-title">Compare Resources (Configuration Drift)</h2>
+          <span class="muted-text">Compare YAML, ConfigMaps, or Secret keys across clusters or namespaces</span>
+        </div>
+        <div class="compare-header-actions">
+          <label class="compact-select" for="compare-kind-select">
+            <span class="selector-label">Kind</span>
+            <select id="compare-kind-select" aria-label="Resource kind to compare">
+              <option value="deployments">Deployments</option>
+              <option value="deploymentconfigs">DeploymentConfigs</option>
+              <option value="statefulsets">StatefulSets</option>
+              <option value="daemonsets">DaemonSets</option>
+              <option value="configmaps">ConfigMaps</option>
+              <option value="secrets">Secrets</option>
+              <option value="routes">Routes</option>
+              <option value="services">Services</option>
+            </select>
+          </label>
+          <button id="compare-swap-btn" class="btn btn-secondary btn-sm" type="button" title="Swap Left and Right">⇄ Swap</button>
+          <button id="compare-close-btn" class="icon-btn" type="button" aria-label="Close compare modal">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="compare-selectors">
+        <div class="compare-side">
+          <div class="compare-side-label"><span class="badge badge-neutral">LEFT · BASELINE</span></div>
+          <div class="compare-field-row">
+            <select id="compare-left-ctx" aria-label="Left cluster context"></select>
+            <select id="compare-left-ns" aria-label="Left namespace"></select>
+            <select id="compare-left-name" aria-label="Left resource name"></select>
+          </div>
+        </div>
+        <div class="compare-side">
+          <div class="compare-side-label"><span class="badge badge-warn">RIGHT · TARGET</span></div>
+          <div class="compare-field-row">
+            <select id="compare-right-ctx" aria-label="Right cluster context"></select>
+            <select id="compare-right-ns" aria-label="Right namespace"></select>
+            <select id="compare-right-name" aria-label="Right resource name"></select>
+          </div>
+        </div>
+      </div>
+
+      <div class="compare-options-bar">
+        <div class="compare-options-left">
+          <label class="checkbox-inline">
+            <input id="compare-ignore-noise" type="checkbox" checked />
+            <span>Ignore runtime noise (uid, status, revision)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="compare-ignore-ns" type="checkbox" checked />
+            <span>Ignore namespace</span>
+          </label>
+          <label id="compare-reveal-secrets-wrap" class="checkbox-inline hidden">
+            <input id="compare-reveal-secrets" type="checkbox" />
+            <span>Reveal Secret plaintext</span>
+          </label>
+        </div>
+        <div class="compare-options-right">
+          <div id="compare-stats" class="diff-stats"></div>
+          <button id="compare-copy-btn" class="btn btn-secondary btn-xs hidden" type="button">Copy Diff</button>
+          <button id="compare-run-btn" class="btn btn-primary btn-sm" type="button">Compare</button>
+        </div>
+      </div>
+
+      <p id="compare-error-msg" class="form-error hidden" style="margin: 10px 18px 0;"></p>
+      <div id="compare-result-body" class="compare-result-body">
+        <div class="compare-placeholder">Select Left &amp; Right resources and click <strong>Compare</strong> to inspect configuration drift.</div>
       </div>
     </div>
   </div>

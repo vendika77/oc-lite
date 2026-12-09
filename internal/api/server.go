@@ -58,6 +58,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/actions/scale", s.handleScaleResource)
 	s.mux.HandleFunc("DELETE /api/pods/{namespace}/{name}", s.handleDeletePod)
 	s.mux.HandleFunc("GET /api/pods/{namespace}/{name}/logs/stream", s.handleStreamPodLogs)
+	s.mux.HandleFunc("POST /api/compare", s.handleCompareResources)
 
 	if s.webFS != nil {
 		fileServer := http.FileServer(http.FS(s.webFS))

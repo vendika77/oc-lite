@@ -118,6 +118,7 @@
     theme: document.documentElement.getAttribute('data-theme') || 'light',
     cmdkItems: [],
     cmdkActiveIndex: 0,
+    lastCompareResult: null,
   };
 
   // --- DOM Cache ---
@@ -138,10 +139,31 @@
     sidebar: document.getElementById('sidebar'),
     sidebarBackdrop: document.getElementById('sidebar-backdrop'),
     sidebarToggleBtn: document.getElementById('sidebar-toggle-btn'),
+    openCompareBtn: document.getElementById('open-compare-btn'),
     connectionDot: document.getElementById('connection-dot'),
     connectionStatusText: document.getElementById('connection-status-text'),
     metaServer: document.getElementById('meta-server'),
     metaSource: document.getElementById('meta-source'),
+
+    compareBackdrop: document.getElementById('compare-modal-backdrop'),
+    compareKindSelect: document.getElementById('compare-kind-select'),
+    compareSwapBtn: document.getElementById('compare-swap-btn'),
+    compareCloseBtn: document.getElementById('compare-close-btn'),
+    compareLeftCtx: document.getElementById('compare-left-ctx'),
+    compareLeftNs: document.getElementById('compare-left-ns'),
+    compareLeftName: document.getElementById('compare-left-name'),
+    compareRightCtx: document.getElementById('compare-right-ctx'),
+    compareRightNs: document.getElementById('compare-right-ns'),
+    compareRightName: document.getElementById('compare-right-name'),
+    compareIgnoreNoise: document.getElementById('compare-ignore-noise'),
+    compareIgnoreNs: document.getElementById('compare-ignore-ns'),
+    compareRevealSecretsWrap: document.getElementById('compare-reveal-secrets-wrap'),
+    compareRevealSecrets: document.getElementById('compare-reveal-secrets'),
+    compareStats: document.getElementById('compare-stats'),
+    compareCopyBtn: document.getElementById('compare-copy-btn'),
+    compareRunBtn: document.getElementById('compare-run-btn'),
+    compareErrorMsg: document.getElementById('compare-error-msg'),
+    compareResultBody: document.getElementById('compare-result-body'),
 
     cmdkBackdrop: document.getElementById('cmdk-backdrop'),
     cmdkInput: document.getElementById('cmdk-input'),
@@ -989,6 +1011,7 @@
                   <button class="btn btn-secondary btn-xs" type="button" data-action="workload-logs" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">Logs</button>
                   <button class="btn btn-secondary btn-xs" type="button" data-action="restart" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">Restart</button>
                   ${scaleBtn}
+                  <button class="btn btn-ghost btn-xs" type="button" data-action="compare" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">Compare</button>
                   <button class="btn btn-ghost btn-xs" type="button" data-action="yaml" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">YAML</button>
                 </div>
               </td>
@@ -1066,6 +1089,7 @@
               <td>
                 <div class="row-actions">
                   <button class="btn btn-secondary btn-xs" type="button" data-action="secret" data-ns="${escapeHTML(s.namespace)}" data-name="${escapeHTML(s.name)}">View Secret</button>
+                  <button class="btn btn-ghost btn-xs" type="button" data-action="compare" data-kind="secrets" data-ns="${escapeHTML(s.namespace)}" data-name="${escapeHTML(s.name)}">Compare</button>
                   <button class="btn btn-ghost btn-xs" type="button" data-action="yaml" data-kind="secrets" data-ns="${escapeHTML(s.namespace)}" data-name="${escapeHTML(s.name)}">YAML</button>
                 </div>
               </td>
@@ -1094,6 +1118,7 @@
               <td>
                 <div class="row-actions">
                   <button class="btn btn-secondary btn-xs" type="button" data-action="configmap" data-ns="${escapeHTML(cm.namespace)}" data-name="${escapeHTML(cm.name)}">Inspect</button>
+                  <button class="btn btn-ghost btn-xs" type="button" data-action="compare" data-kind="configmaps" data-ns="${escapeHTML(cm.namespace)}" data-name="${escapeHTML(cm.name)}">Compare</button>
                   <button class="btn btn-ghost btn-xs" type="button" data-action="yaml" data-kind="configmaps" data-ns="${escapeHTML(cm.namespace)}" data-name="${escapeHTML(cm.name)}">YAML</button>
                 </div>
               </td>
@@ -3502,6 +3527,7 @@
       else if (action === 'restart') openRestartModal(kind, ns, name);
       else if (action === 'scale') openScaleModal(kind, ns, name, Number(btn.getAttribute('data-replicas') || 1));
       else if (action === 'delete-pod') openDeletePodModal(ns, name);
+      else if (action === 'compare') openCompareModal({ kind, leftCtx: state.currentContext, leftNs: ns, leftName: name });
     });
 
     el.resourceFilter.addEventListener('input', (e) => {
@@ -3597,6 +3623,59 @@
     el.diffApplyBtn.addEventListener('click', applyPendingDiff);
     el.diffSecretPlaintextChk.addEventListener('change', renderDiffPreviewBody);
 
+    // Compare / Configuration Drift Modal
+    if (el.openCompareBtn) {
+      el.openCompareBtn.addEventListener('click', () => {
+        closeMobileSidebar();
+        openCompareModal();
+      });
+    }
+    if (el.compareCloseBtn) {
+      el.compareCloseBtn.addEventListener('click', closeCompareModal);
+    }
+    if (el.compareBackdrop) {
+      el.compareBackdrop.addEventListener('click', (e) => {
+        if (e.target === el.compareBackdrop) closeCompareModal();
+      });
+    }
+    if (el.compareKindSelect) {
+      el.compareKindSelect.addEventListener('change', async () => {
+        updateCompareKindControls();
+        await Promise.all([
+          loadCompareResources('left', el.compareLeftName.value),
+          loadCompareResources('right', el.compareRightName.value),
+        ]);
+      });
+    }
+    if (el.compareLeftCtx) {
+      el.compareLeftCtx.addEventListener('change', () => loadCompareNamespaces('left'));
+    }
+    if (el.compareRightCtx) {
+      el.compareRightCtx.addEventListener('change', () => loadCompareNamespaces('right'));
+    }
+    if (el.compareLeftNs) {
+      el.compareLeftNs.addEventListener('change', () => loadCompareResources('left'));
+    }
+    if (el.compareRightNs) {
+      el.compareRightNs.addEventListener('change', () => loadCompareResources('right', el.compareLeftName.value));
+    }
+    if (el.compareSwapBtn) {
+      el.compareSwapBtn.addEventListener('click', swapCompareSides);
+    }
+    if (el.compareRunBtn) {
+      el.compareRunBtn.addEventListener('click', runCompare);
+    }
+    if (el.compareCopyBtn) {
+      el.compareCopyBtn.addEventListener('click', copyCompareDiff);
+    }
+    [el.compareIgnoreNoise, el.compareIgnoreNs, el.compareRevealSecrets].forEach((chk) => {
+      if (chk) {
+        chk.addEventListener('change', () => {
+          if (state.lastCompareResult) runCompare();
+        });
+      }
+    });
+
     // Theme Toggle & Command Palette
     if (el.themeToggleBtn) {
       el.themeToggleBtn.addEventListener('click', toggleTheme);
@@ -3659,6 +3738,7 @@
 
       if (e.key === 'Escape') {
         if (el.cmdkBackdrop && !el.cmdkBackdrop.classList.contains('hidden')) closeCmdk();
+        else if (el.compareBackdrop && !el.compareBackdrop.classList.contains('hidden')) closeCompareModal();
         else if (!el.diffBackdrop.classList.contains('hidden')) closeDiffPreviewModal();
         else if (!el.confirmBackdrop.classList.contains('hidden')) closeConfirmModal();
         else if (!el.scaleBackdrop.classList.contains('hidden')) closeScaleModal();
@@ -3771,6 +3851,11 @@
     // 4. Quick actions
     const actions = [
       {
+        title: 'Compare Resources (Staging vs Prod Drift)',
+        sub: 'Diff',
+        run: () => openCompareModal(),
+      },
+      {
         title: state.theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
         sub: 'Theme',
         run: () => toggleTheme(),
@@ -3847,6 +3932,371 @@
     if (!item) return;
     closeCmdk();
     item.run();
+  }
+
+  // --- Resource Compare / Configuration Drift ---
+  const COMPARE_SUPPORTED_KINDS = new Set([
+    'deployments',
+    'deploymentconfigs',
+    'statefulsets',
+    'daemonsets',
+    'configmaps',
+    'secrets',
+    'routes',
+    'services',
+  ]);
+
+  function updateCompareKindControls() {
+    const isSecret = el.compareKindSelect && el.compareKindSelect.value === 'secrets';
+    if (el.compareRevealSecretsWrap) {
+      el.compareRevealSecretsWrap.classList.toggle('hidden', !isSecret);
+    }
+    if (!isSecret && el.compareRevealSecrets) {
+      el.compareRevealSecrets.checked = false;
+    }
+  }
+
+  function populateCompareContexts(preferredLeft, preferredRight) {
+    const populate = (sel, chosen) => {
+      sel.innerHTML = '';
+      state.contexts.forEach((c) => {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = c.name;
+        if (c.id === chosen) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    };
+    const leftCtx = preferredLeft || state.currentContext || (state.contexts[0] ? state.contexts[0].id : '');
+    let rightCtx = preferredRight || '';
+    if (!rightCtx) {
+      const other = state.contexts.find((c) => c.id !== leftCtx);
+      rightCtx = other ? other.id : leftCtx;
+    }
+    populate(el.compareLeftCtx, leftCtx);
+    populate(el.compareRightCtx, rightCtx);
+  }
+
+  async function loadCompareNamespaces(side, preferredNs = '', preferredName = '') {
+    const ctxSel = side === 'left' ? el.compareLeftCtx : el.compareRightCtx;
+    const nsSel = side === 'left' ? el.compareLeftNs : el.compareRightNs;
+    const nameSel = side === 'left' ? el.compareLeftName : el.compareRightName;
+    const ctxId = ctxSel.value;
+    if (!ctxId) {
+      nsSel.innerHTML = '<option value="">No namespaces</option>';
+      nameSel.innerHTML = '<option value="">No resources</option>';
+      return;
+    }
+    nsSel.innerHTML = '<option value="">Loading...</option>';
+    try {
+      const data = await apiFetch(`/api/namespaces?context=${encodeURIComponent(ctxId)}`);
+      const namespaces = data.items || [];
+      nsSel.innerHTML = '';
+      if (namespaces.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = preferredNs || '';
+        opt.textContent = preferredNs || '(no namespaces)';
+        nsSel.appendChild(opt);
+      } else {
+        const activeCtx = state.contexts.find((c) => c.id === ctxId);
+        let chosen = preferredNs;
+        if (!chosen || !namespaces.some((n) => n.name === chosen)) {
+          if (side === 'right' && el.compareLeftCtx.value === ctxId && namespaces.length > 1) {
+            const diffNs = namespaces.find((n) => n.name !== el.compareLeftNs.value);
+            chosen = diffNs ? diffNs.name : namespaces[0].name;
+          } else if (activeCtx && activeCtx.defaultNamespace && namespaces.some((n) => n.name === activeCtx.defaultNamespace)) {
+            chosen = activeCtx.defaultNamespace;
+          } else {
+            chosen = namespaces[0].name;
+          }
+        }
+        namespaces.forEach((ns) => {
+          const opt = document.createElement('option');
+          opt.value = ns.name;
+          opt.textContent = ns.name;
+          if (ns.name === chosen) opt.selected = true;
+          nsSel.appendChild(opt);
+        });
+      }
+      await loadCompareResources(side, preferredName || (side === 'right' ? el.compareLeftName.value : ''));
+    } catch (err) {
+      nsSel.innerHTML = `<option value="">Error loading NS</option>`;
+      nameSel.innerHTML = `<option value="">—</option>`;
+    }
+  }
+
+  async function loadCompareResources(side, preferredName = '') {
+    const ctxSel = side === 'left' ? el.compareLeftCtx : el.compareRightCtx;
+    const nsSel = side === 'left' ? el.compareLeftNs : el.compareRightNs;
+    const nameSel = side === 'left' ? el.compareLeftName : el.compareRightName;
+    const ctxId = ctxSel.value;
+    const ns = nsSel.value;
+    const kind = el.compareKindSelect.value;
+
+    if (!ctxId || !ns) {
+      nameSel.innerHTML = '<option value="">Select namespace</option>';
+      return;
+    }
+    nameSel.innerHTML = '<option value="">Loading...</option>';
+    try {
+      const data = await apiFetch(
+        `/api/resources/${encodeURIComponent(kind)}?context=${encodeURIComponent(ctxId)}&namespace=${encodeURIComponent(ns)}`
+      );
+      const items = data.items || [];
+      nameSel.innerHTML = '';
+      if (items.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = `(no ${kind})`;
+        nameSel.appendChild(opt);
+        return;
+      }
+      const chosen = preferredName && items.some((i) => i.name === preferredName) ? preferredName : items[0].name;
+      items.forEach((it) => {
+        const opt = document.createElement('option');
+        opt.value = it.name;
+        opt.textContent = it.name;
+        if (it.name === chosen) opt.selected = true;
+        nameSel.appendChild(opt);
+      });
+    } catch {
+      nameSel.innerHTML = '<option value="">Error loading</option>';
+    }
+  }
+
+  async function openCompareModal(prefill = {}) {
+    if (!el.compareBackdrop) return;
+    if (state.contexts.length === 0) {
+      showToast('Connect to at least one cluster first', 'error');
+      return;
+    }
+
+    const chosenKind =
+      prefill.kind && COMPARE_SUPPORTED_KINDS.has(prefill.kind)
+        ? prefill.kind
+        : COMPARE_SUPPORTED_KINDS.has(state.activeKind)
+          ? state.activeKind
+          : 'deployments';
+    el.compareKindSelect.value = chosenKind;
+    el.compareRevealSecrets.checked = false;
+    updateCompareKindControls();
+
+    state.lastCompareResult = null;
+    el.compareStats.innerHTML = '';
+    el.compareCopyBtn.classList.add('hidden');
+    el.compareErrorMsg.classList.add('hidden');
+    el.compareResultBody.innerHTML =
+      '<div class="compare-placeholder">Loading cluster resources for comparison...</div>';
+
+    el.compareBackdrop.classList.remove('hidden');
+
+    populateCompareContexts(prefill.leftCtx || state.currentContext, prefill.rightCtx || '');
+    const leftNsPref = prefill.leftNs || (state.currentNamespace !== '_all' ? state.currentNamespace : '');
+    await loadCompareNamespaces('left', leftNsPref, prefill.leftName || '');
+    await loadCompareNamespaces('right', prefill.rightNs || '', prefill.rightName || prefill.leftName || el.compareLeftName.value);
+
+    if (el.compareLeftName.value && el.compareRightName.value) {
+      await runCompare();
+    } else {
+      el.compareResultBody.innerHTML =
+        '<div class="compare-placeholder">Select Left &amp; Right resources and click <strong>Compare</strong> to inspect configuration drift.</div>';
+    }
+  }
+
+  function closeCompareModal() {
+    if (!el.compareBackdrop) return;
+    el.compareBackdrop.classList.add('hidden');
+  }
+
+  async function swapCompareSides() {
+    const lCtx = el.compareLeftCtx.value;
+    const lNs = el.compareLeftNs.value;
+    const lName = el.compareLeftName.value;
+    const rCtx = el.compareRightCtx.value;
+    const rNs = el.compareRightNs.value;
+    const rName = el.compareRightName.value;
+
+    el.compareLeftCtx.value = rCtx;
+    el.compareRightCtx.value = lCtx;
+    await Promise.all([
+      loadCompareNamespaces('left', rNs, rName),
+      loadCompareNamespaces('right', lNs, lName),
+    ]);
+    if (el.compareLeftName.value && el.compareRightName.value) {
+      await runCompare();
+    }
+  }
+
+  async function runCompare() {
+    const leftName = el.compareLeftName.value;
+    const rightName = el.compareRightName.value;
+    if (!leftName || !rightName) {
+      el.compareErrorMsg.textContent = 'Please select both a Left (baseline) and Right (target) resource.';
+      el.compareErrorMsg.classList.remove('hidden');
+      return;
+    }
+
+    el.compareErrorMsg.classList.add('hidden');
+    el.compareRunBtn.disabled = true;
+    el.compareRunBtn.textContent = 'Comparing...';
+    el.compareResultBody.innerHTML = '<div class="compare-placeholder">Fetching and diffing resources...</div>';
+
+    try {
+      const data = await apiFetch('/api/compare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: el.compareKindSelect.value,
+          left: {
+            context: el.compareLeftCtx.value,
+            namespace: el.compareLeftNs.value,
+            name: leftName,
+          },
+          right: {
+            context: el.compareRightCtx.value,
+            namespace: el.compareRightNs.value,
+            name: rightName,
+          },
+          ignoreNoise: el.compareIgnoreNoise.checked,
+          ignoreNamespace: el.compareIgnoreNs.checked,
+          revealSecrets: el.compareRevealSecrets.checked,
+        }),
+      });
+      state.lastCompareResult = data;
+      renderCompareResult(data);
+    } catch (err) {
+      el.compareErrorMsg.textContent = err.message || 'Compare failed';
+      el.compareErrorMsg.classList.remove('hidden');
+      el.compareResultBody.innerHTML =
+        '<div class="compare-placeholder">Unable to compare the selected resources. Check the error above.</div>';
+    } finally {
+      el.compareRunBtn.disabled = false;
+      el.compareRunBtn.textContent = 'Compare';
+    }
+  }
+
+  function renderCompareResult(data) {
+    el.compareCopyBtn.classList.remove('hidden');
+    if (data.identical) {
+      el.compareStats.innerHTML = '<span class="badge badge-ok">Identical · No Drift</span>';
+    } else {
+      el.compareStats.innerHTML = `
+        <span class="diff-stats-add">+${data.added} added</span>
+        <span class="diff-stats-del">−${data.removed} removed</span>
+      `;
+    }
+
+    const sections = [];
+
+    if (data.identical) {
+      sections.push(`
+        <div class="compare-identical-banner">
+          <span>No configuration drift detected between <code>${escapeHTML(data.left.namespace)}/${escapeHTML(data.left.name)}</code> and <code>${escapeHTML(data.right.namespace)}/${escapeHTML(data.right.name)}</code>.</span>
+        </div>
+      `);
+    }
+
+    // Key Drift Matrix for Secrets & ConfigMaps
+    if (Array.isArray(data.keyDiffs) && data.keyDiffs.length > 0) {
+      const ks = data.keySummary || {};
+      const isSecret = data.kind === 'secrets';
+      const masked = Boolean(data.secretsMasked);
+      const rowsHtml = data.keyDiffs
+        .map((kd) => {
+          let statusBadge = '<span class="badge badge-ok">Match</span>';
+          let rowCls = '';
+          if (kd.status === 'changed') {
+            statusBadge = '<span class="badge badge-warn">Value Differs</span>';
+            rowCls = 'drift-changed';
+          } else if (kd.status === 'only-left') {
+            statusBadge = '<span class="badge badge-err">Missing in Right</span>';
+            rowCls = 'drift-only-left';
+          } else if (kd.status === 'only-right') {
+            statusBadge = '<span class="badge badge-ok">Only in Right</span>';
+            rowCls = 'drift-only-right';
+          }
+
+          const formatCell = (present, size, hash, val) => {
+            if (!present) return '<span class="muted-text">— missing —</span>';
+            if (isSecret && masked) {
+              return `<span class="mono">${size} B · sha256:<code>${escapeHTML(hash)}</code></span>`;
+            }
+            const preview = (val || '').length > 90 ? `${val.slice(0, 90)}…` : (val || '');
+            return `<span class="mono">${escapeHTML(preview)}</span>`;
+          };
+
+          return `<tr class="${rowCls}">
+            <td class="mono"><strong>${escapeHTML(kd.key)}</strong></td>
+            <td>${formatCell(kd.leftPresent, kd.leftSize, kd.leftHash, kd.leftValue)}</td>
+            <td>${formatCell(kd.rightPresent, kd.rightSize, kd.rightHash, kd.rightValue)}</td>
+            <td>${statusBadge}</td>
+          </tr>`;
+        })
+        .join('');
+
+      sections.push(`
+        <div class="compare-section">
+          <div class="compare-section-header">
+            <span>${isSecret ? (masked ? 'Secret Key Drift Matrix (Values Masked · SHA-256 Fingerprint)' : 'Secret Key Drift Matrix (Plaintext Revealed)') : 'ConfigMap Key Drift Matrix'}</span>
+            <span class="mono">${ks.total || 0} keys · ${ks.same || 0} match · ${ks.changed || 0} changed · ${ks.onlyLeft || 0} missing in right · ${ks.onlyRight || 0} only in right</span>
+          </div>
+          <table class="compare-key-table">
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Left (${escapeHTML(data.left.namespace)}/${escapeHTML(data.left.name)})</th>
+                <th>Right (${escapeHTML(data.right.namespace)}/${escapeHTML(data.right.name)})</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `);
+    }
+
+    // Unified YAML Diff Viewer
+    const diffLines = data.diffLines || [];
+    if (diffLines.length > 0) {
+      const diffHtml = diffLines
+        .map((line) => {
+          if (line.type === 'sep') {
+            return `<div class="diff-sep">${escapeHTML(line.text)}</div>`;
+          }
+          const cls = line.type === 'add' ? 'diff-add' : line.type === 'del' ? 'diff-del' : 'diff-ctx';
+          const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
+          const lNum = line.leftLine ? String(line.leftLine) : '';
+          const rNum = line.rightLine ? String(line.rightLine) : '';
+          return `<div class="diff-line ${cls}"><span class="compare-line-num">${lNum}</span><span class="compare-line-num">${rNum}</span><span class="diff-gutter">${sign}</span><span class="line-content">${escapeHTML(line.text)}</span></div>`;
+        })
+        .join('');
+
+      sections.push(`
+        <div class="compare-section">
+          <div class="compare-section-header">
+            <span>Unified YAML Diff</span>
+            <span class="mono">− ${escapeHTML(data.left.namespace)}/${escapeHTML(data.left.name)} &nbsp;→&nbsp; + ${escapeHTML(data.right.namespace)}/${escapeHTML(data.right.name)}</span>
+          </div>
+          <div class="compare-diff-viewer">${diffHtml}</div>
+        </div>
+      `);
+    }
+
+    el.compareResultBody.innerHTML = sections.join('');
+  }
+
+  function copyCompareDiff() {
+    const data = state.lastCompareResult;
+    if (!data) return;
+    const header = `--- ${data.left.context} ${data.left.namespace}/${data.left.name}\n+++ ${data.right.context} ${data.right.namespace}/${data.right.name}\n`;
+    const body = (data.diffLines || [])
+      .map((l) => {
+        if (l.type === 'sep') return '@@ ... @@';
+        const sign = l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' ';
+        return `${sign}${l.text}`;
+      })
+      .join('\n');
+    copyToClipboard(header + (body || '(identical)'), 'Copied unified diff to clipboard');
   }
 
   function closeMobileSidebar() {

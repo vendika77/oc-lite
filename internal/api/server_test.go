@@ -625,4 +625,83 @@ func TestAPILargePodListChunkedPagination(t *testing.T) {
 	}
 }
 
+func TestAPICompareResourcesAndSecretDrift(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	// 1. Cross-cluster Deployment comparison (staging vs prod)
+	depPayload := `{"kind":"deployments","left":{"context":"ocp-prod-jakarta","namespace":"payments-prod","name":"payment-gateway"},"right":{"context":"ocp-staging-dev","namespace":"payments-staging","name":"payment-gateway"},"ignoreNoise":true,"ignoreNamespace":true}`
+	resp, err := http.Post(ts.URL+"/api/compare", "application/json", strings.NewReader(depPayload))
+	if err != nil {
+		t.Fatalf("POST /api/compare deployments: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("compare deployments status = %d, body = %s", resp.StatusCode, string(body))
+	}
+	var depRes compareResponse
+	if err := json.NewDecoder(resp.Body).Decode(&depRes); err != nil {
+		t.Fatalf("decode compare deployments: %v", err)
+	}
+	if depRes.Identical {
+		t.Fatalf("expected deployment drift between prod and staging, got identical")
+	}
+	if depRes.Added == 0 || depRes.Removed == 0 {
+		t.Fatalf("expected non-zero added/removed lines, got +%d/-%d", depRes.Added, depRes.Removed)
+	}
+	if strings.Contains(depRes.LeftYAML, "creationTimestamp:") || strings.Contains(depRes.LeftYAML, "\nstatus:") {
+		t.Fatalf("expected runtime noise stripped when ignoreNoise=true")
+	}
+
+	// 2. Cross-cluster ConfigMap key drift comparison
+	cmPayload := `{"kind":"configmaps","left":{"context":"ocp-prod-jakarta","namespace":"payments-prod","name":"payment-gateway-config"},"right":{"context":"ocp-staging-dev","namespace":"payments-staging","name":"staging-config"},"ignoreNoise":true,"ignoreNamespace":true}`
+	resp2, err := http.Post(ts.URL+"/api/compare", "application/json", strings.NewReader(cmPayload))
+	if err != nil {
+		t.Fatalf("POST /api/compare configmaps: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("compare configmaps status = %d, body = %s", resp2.StatusCode, string(body))
+	}
+	var cmRes compareResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&cmRes); err != nil {
+		t.Fatalf("decode compare configmaps: %v", err)
+	}
+	if cmRes.KeySummary == nil || cmRes.KeySummary.Total == 0 {
+		t.Fatalf("expected ConfigMap key summary, got %+v", cmRes.KeySummary)
+	}
+
+	// 3. Cross-cluster Secret key drift comparison (masked by default — zero plaintext leak)
+	secPayload := `{"kind":"secrets","left":{"context":"ocp-prod-jakarta","namespace":"payments-prod","name":"payment-db-credentials"},"right":{"context":"ocp-staging-dev","namespace":"payments-staging","name":"staging-db-credentials"},"ignoreNoise":true,"ignoreNamespace":true,"revealSecrets":false}`
+	resp3, err := http.Post(ts.URL+"/api/compare", "application/json", strings.NewReader(secPayload))
+	if err != nil {
+		t.Fatalf("POST /api/compare secrets: %v", err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp3.Body)
+		t.Fatalf("compare secrets status = %d, body = %s", resp3.StatusCode, string(body))
+	}
+	var secRes compareResponse
+	if err := json.NewDecoder(resp3.Body).Decode(&secRes); err != nil {
+		t.Fatalf("decode compare secrets: %v", err)
+	}
+	if !secRes.SecretsMasked {
+		t.Fatalf("expected secretsMasked=true by default")
+	}
+	if len(secRes.KeyDiffs) == 0 {
+		t.Fatalf("expected Secret key diffs, got 0")
+	}
+	for _, kd := range secRes.KeyDiffs {
+		if kd.LeftValue != "" || kd.RightValue != "" {
+			t.Fatalf("secret plaintext leaked in masked compare for key %q", kd.Key)
+		}
+		if kd.LeftPresent && len(kd.LeftHash) != 8 {
+			t.Fatalf("expected 8-char sha256 fingerprint for left key %q, got %q", kd.Key, kd.LeftHash)
+		}
+	}
+}
+
+
 
