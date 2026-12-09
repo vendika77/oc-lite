@@ -346,10 +346,12 @@ func (c *mockCluster) handler() http.Handler {
 		switch r.Method {
 		case http.MethodGet:
 			if name == "" {
-				c.handleList(w, kind, ns)
+				c.handleList(w, r, kind, ns)
 			} else {
 				c.handleGet(w, kind, ns, name)
 			}
+		case http.MethodPut:
+			c.handlePut(w, r, kind, ns, name)
 		case http.MethodPatch:
 			c.handlePatch(w, r, kind, ns, name)
 		case http.MethodDelete:
@@ -360,22 +362,75 @@ func (c *mockCluster) handler() http.Handler {
 	})
 }
 
-func (c *mockCluster) handleList(w http.ResponseWriter, kind, ns string) {
+func (c *mockCluster) handleList(w http.ResponseWriter, r *http.Request, kind, ns string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	labelSel := parseSimpleSelector(r.URL.Query().Get("labelSelector"))
+	fieldSel := parseSimpleSelector(r.URL.Query().Get("fieldSelector"))
 
 	all := c.resources[kind]
 	filtered := make([]map[string]any, 0, len(all))
 	for _, obj := range all {
-		if ns == "" || getNestedStr(obj, "metadata", "namespace") == ns {
-			filtered = append(filtered, cloneMap(obj))
+		if ns != "" && getNestedStr(obj, "metadata", "namespace") != ns {
+			continue
 		}
+		if len(labelSel) > 0 && !matchesLabels(obj, labelSel) {
+			continue
+		}
+		if len(fieldSel) > 0 && !matchesFields(obj, fieldSel) {
+			continue
+		}
+		filtered = append(filtered, cloneMap(obj))
 	}
 	writeJSONResp(w, http.StatusOK, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "List",
 		"items":      filtered,
 	})
+}
+
+func parseSimpleSelector(raw string) map[string]string {
+	out := map[string]string{}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return out
+	}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(part, "="); ok {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+func matchesLabels(obj map[string]any, sel map[string]string) bool {
+	meta, _ := obj["metadata"].(map[string]any)
+	labels, _ := meta["labels"].(map[string]any)
+	if len(labels) == 0 {
+		return false
+	}
+	for k, want := range sel {
+		got, _ := labels[k].(string)
+		if got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesFields(obj map[string]any, sel map[string]string) bool {
+	for k, want := range sel {
+		path := strings.Split(k, ".")
+		if getNestedStr(obj, path...) != want {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *mockCluster) handleGet(w http.ResponseWriter, kind, ns, name string) {
@@ -389,6 +444,36 @@ func (c *mockCluster) handleGet(w http.ResponseWriter, kind, ns, name string) {
 		}
 	}
 	writeK8sError(w, http.StatusNotFound, "NotFound", fmt.Sprintf("%s %q not found in namespace %q", kind, name, ns))
+}
+
+func (c *mockCluster) handlePut(w http.ResponseWriter, r *http.Request, kind, ns, name string) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	var updated map[string]any
+	if err := json.Unmarshal(body, &updated); err != nil {
+		writeK8sError(w, http.StatusBadRequest, "BadRequest", "invalid JSON body")
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	items := c.resources[kind]
+	for idx, obj := range items {
+		if getNestedStr(obj, "metadata", "namespace") == ns && getNestedStr(obj, "metadata", "name") == name {
+			if meta, ok := updated["metadata"].(map[string]any); ok {
+				meta["name"] = name
+				meta["namespace"] = ns
+				if meta["creationTimestamp"] == nil || meta["creationTimestamp"] == "" {
+					meta["creationTimestamp"] = getNestedStr(obj, "metadata", "creationTimestamp")
+				}
+			}
+			items[idx] = updated
+			c.appendEventLocked(ns, "Normal", "Updated", fmt.Sprintf("Updated %s/%s via OC-Lite", titleKind(kind), name), titleKind(kind), name, "oc-lite-ui")
+			writeJSONResp(w, http.StatusOK, cloneMap(updated))
+			return
+		}
+	}
+	writeK8sError(w, http.StatusNotFound, "NotFound", fmt.Sprintf("%s %q not found", kind, name))
 }
 
 func (c *mockCluster) handlePatch(w http.ResponseWriter, r *http.Request, kind, ns, name string) {
@@ -849,30 +934,120 @@ type podContainerSpec struct {
 	Reason       string
 }
 
+func deriveAppLabel(podName string) string {
+	for _, prefix := range []string{
+		"payment-gateway",
+		"settlement-worker",
+		"auth-proxy",
+		"notification-svc",
+		"legacy-billing-dc",
+		"redis-session",
+		"user-directory",
+		"log-forwarder",
+		"checkout-canary",
+	} {
+		if strings.HasPrefix(podName, prefix) {
+			return prefix
+		}
+	}
+	return podName
+}
+
 func podObj(name, ns, phase, _ string, _ int64, node, podIP, created string, containers []podContainerSpec, managedFields []any) map[string]any {
+	appLabel := deriveAppLabel(name)
 	specContainers := make([]any, 0, len(containers))
 	statuses := make([]any, 0, len(containers))
-	for _, c := range containers {
-		specContainers = append(specContainers, map[string]any{
+	allReady := true
+
+	for i, c := range containers {
+		if !c.Ready {
+			allReady = false
+		}
+		cSpec := map[string]any{
 			"name":  c.Name,
 			"image": c.Image,
-		})
+			"ports": []any{map[string]any{"name": "http", "containerPort": 8080 + i*10, "protocol": "TCP"}},
+			"resources": map[string]any{
+				"requests": map[string]any{"cpu": "150m", "memory": "256Mi"},
+				"limits":   map[string]any{"cpu": "500m", "memory": "512Mi"},
+			},
+			"livenessProbe": map[string]any{
+				"httpGet": map[string]any{"path": "/healthz", "port": 8080},
+			},
+			"readinessProbe": map[string]any{
+				"httpGet": map[string]any{"path": "/readyz", "port": 8080},
+			},
+		}
+		if ns == "payments-prod" && i == 0 {
+			cSpec["envFrom"] = []any{
+				map[string]any{"secretRef": map[string]any{"name": "payment-db-credentials"}},
+				map[string]any{"configMapRef": map[string]any{"name": "payment-gateway-config"}},
+			}
+			cSpec["volumeMounts"] = []any{
+				map[string]any{"name": "app-config", "mountPath": "/etc/app/config", "readOnly": true},
+				map[string]any{"name": "tls-certs", "mountPath": "/etc/tls", "readOnly": true},
+			}
+		}
+		specContainers = append(specContainers, cSpec)
+
 		stateObj := map[string]any{}
 		switch c.State {
 		case "Waiting":
-			stateObj["waiting"] = map[string]any{"reason": c.Reason}
+			msg := ""
+			if c.Reason == "CrashLoopBackOff" {
+				msg = "back-off 5m0s restarting failed container=" + c.Name
+			}
+			stateObj["waiting"] = map[string]any{"reason": c.Reason, "message": msg}
 		case "Terminated":
-			stateObj["terminated"] = map[string]any{"reason": c.Reason}
+			stateObj["terminated"] = map[string]any{"reason": c.Reason, "exitCode": int64(1)}
 		default:
 			stateObj["running"] = map[string]any{"startedAt": created}
 		}
-		statuses = append(statuses, map[string]any{
+
+		stEntry := map[string]any{
 			"name":         c.Name,
 			"ready":        c.Ready,
 			"restartCount": c.RestartCount,
 			"state":        stateObj,
-		})
+		}
+		if c.Reason == "CrashLoopBackOff" {
+			stEntry["lastState"] = map[string]any{
+				"terminated": map[string]any{
+					"reason":     "OOMKilled",
+					"exitCode":   int64(137),
+					"finishedAt": created,
+				},
+			}
+		}
+		statuses = append(statuses, stEntry)
 	}
+
+	volumes := []any{
+		map[string]any{"name": "tmp-dir", "emptyDir": map[string]any{}},
+	}
+	if ns == "payments-prod" {
+		volumes = append([]any{
+			map[string]any{"name": "app-config", "configMap": map[string]any{"name": "payment-gateway-config"}},
+			map[string]any{"name": "tls-certs", "secret": map[string]any{"secretName": "gateway-tls-cert"}},
+		}, volumes...)
+	}
+
+	readyCond := "True"
+	readyReason := ""
+	if !allReady {
+		readyCond = "False"
+		readyReason = "ContainersNotReady"
+	}
+	scheduledCond := "True"
+	if node == "" {
+		scheduledCond = "False"
+	}
+
+	hostIP := ""
+	if node != "" {
+		hostIP = "10.0.12.24"
+	}
+
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
@@ -880,16 +1055,31 @@ func podObj(name, ns, phase, _ string, _ int64, node, podIP, created string, con
 			"name":              name,
 			"namespace":         ns,
 			"creationTimestamp": created,
-			"managedFields":     managedFields,
+			"labels":            map[string]any{"app": appLabel},
+			"ownerReferences": []any{
+				map[string]any{"kind": "ReplicaSet", "name": appLabel + "-rs"},
+			},
+			"managedFields": managedFields,
 		},
 		"spec": map[string]any{
-			"nodeName":   node,
-			"containers": specContainers,
+			"nodeName":           node,
+			"serviceAccountName": "default",
+			"restartPolicy":      "Always",
+			"containers":         specContainers,
+			"volumes":            volumes,
 		},
 		"status": map[string]any{
 			"phase":             phase,
+			"qosClass":          "Burstable",
 			"podIP":             podIP,
+			"hostIP":            hostIP,
 			"containerStatuses": statuses,
+			"conditions": []any{
+				map[string]any{"type": "Initialized", "status": "True", "lastTransitionTime": created},
+				map[string]any{"type": "Ready", "status": readyCond, "reason": readyReason, "lastTransitionTime": created},
+				map[string]any{"type": "ContainersReady", "status": readyCond, "reason": readyReason, "lastTransitionTime": created},
+				map[string]any{"type": "PodScheduled", "status": scheduledCond, "lastTransitionTime": created},
+			},
 		},
 	}
 }

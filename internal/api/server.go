@@ -44,8 +44,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/namespaces", s.handleListNamespaces)
 	s.mux.HandleFunc("GET /api/resources/{kind}", s.handleListResources)
 	s.mux.HandleFunc("GET /api/yaml/{kind}/{namespace}/{name}", s.handleGetYAML)
+	s.mux.HandleFunc("PUT /api/yaml/{kind}/{namespace}/{name}", s.handleUpdateYAML)
 	s.mux.HandleFunc("GET /api/secrets/{namespace}/{name}/decoded", s.handleGetSecretDecoded)
+	s.mux.HandleFunc("PUT /api/secrets/{namespace}/{name}/data", s.handleUpdateSecretData)
 	s.mux.HandleFunc("GET /api/configmaps/{namespace}/{name}/detail", s.handleGetConfigMapDetail)
+	s.mux.HandleFunc("PUT /api/configmaps/{namespace}/{name}/data", s.handleUpdateConfigMapData)
+
+	s.mux.HandleFunc("GET /api/workloads/{kind}/{namespace}/{name}/pods", s.handleListWorkloadPods)
+	s.mux.HandleFunc("GET /api/workloads/{kind}/{namespace}/{name}/logs/stream", s.handleStreamWorkloadLogs)
+	s.mux.HandleFunc("GET /api/pods/{namespace}/{name}/overview", s.handleGetPodOverview)
 
 	s.mux.HandleFunc("POST /api/actions/restart", s.handleRolloutRestart)
 	s.mux.HandleFunc("POST /api/actions/scale", s.handleScaleResource)

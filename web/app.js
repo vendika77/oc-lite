@@ -58,19 +58,27 @@
 
     drawer: {
       open: false,
-      mode: 'yaml', // yaml | logs | secret | configmap
+      mode: 'yaml', // yaml | logs | workload-logs | overview | secret | configmap
       kind: '',
       namespace: '',
       name: '',
       yamlText: '',
       yamlManagedFields: false,
       yamlSearch: '',
+      yamlEditing: false,
+      yamlDraft: '',
       secretData: null,
       secretRevealAll: false,
       secretRevealedKeys: new Set(),
       secretSearch: '',
+      secretEditing: false,
+      secretDraft: {},
+      secretRemovedKeys: new Set(),
       configMapData: null,
       configMapSearch: '',
+      configMapEditing: false,
+      configMapDraft: {},
+      podOverview: null,
       podMeta: null,
       logContainer: '',
       logTailLines: 200,
@@ -85,10 +93,15 @@
       logs: [],
       pendingLogs: [],
       logEventSource: null,
+      aggPods: [],
+      aggSelectedPod: '',
+      aggLogs: [],
+      aggPendingLogs: [],
     },
 
     pendingConfirm: null,
     pendingScale: null,
+    pendingDiff: null,
     tokenModalTab: 'paste', // paste | manual
   };
 
@@ -183,6 +196,18 @@
     tokenCloseBtn: document.getElementById('token-close-btn'),
     tokenCancelBtn: document.getElementById('token-cancel-btn'),
     tokenSubmitBtn: document.getElementById('token-submit-btn'),
+
+    diffBackdrop: document.getElementById('diff-modal-backdrop'),
+    diffTitle: document.getElementById('diff-modal-title'),
+    diffTargetLabel: document.getElementById('diff-target-label'),
+    diffStats: document.getElementById('diff-stats'),
+    diffSecretToggleWrap: document.getElementById('diff-secret-toggle-wrap'),
+    diffSecretPlaintextChk: document.getElementById('diff-secret-plaintext-chk'),
+    diffPreviewBody: document.getElementById('diff-preview-body'),
+    diffErrorMsg: document.getElementById('diff-error-msg'),
+    diffCloseBtn: document.getElementById('diff-close-btn'),
+    diffCancelBtn: document.getElementById('diff-cancel-btn'),
+    diffApplyBtn: document.getElementById('diff-apply-btn'),
 
     toastStack: document.getElementById('toast-stack'),
   };
@@ -699,7 +724,7 @@
               : `<button class="btn btn-secondary btn-xs" type="button" data-action="scale" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}" data-replicas="${desired}">Scale</button>`;
 
             return `<tr>
-              <td><span class="cell-name">${escapeHTML(d.name)}</span>${subInfo}</td>
+              <td><button class="clickable-name" type="button" data-action="workload-logs" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">${escapeHTML(d.name)}</button>${subInfo}</td>
               ${showNS ? `<td class="mono">${escapeHTML(d.namespace)}</td>` : ''}
               <td><span class="badge ${badgeCls}">${ready}/${desired}</span></td>
               ${isDC ? `<td class="mono">#${d.latestVersion || 0}</td>` : ''}
@@ -707,6 +732,7 @@
               <td>${escapeHTML(formatAge(d.creationTimestamp))}</td>
               <td>
                 <div class="row-actions">
+                  <button class="btn btn-secondary btn-xs" type="button" data-action="workload-logs" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">Logs</button>
                   <button class="btn btn-secondary btn-xs" type="button" data-action="restart" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">Restart</button>
                   ${scaleBtn}
                   <button class="btn btn-ghost btn-xs" type="button" data-action="yaml" data-kind="${escapeHTML(state.activeKind)}" data-ns="${escapeHTML(d.namespace)}" data-name="${escapeHTML(d.name)}">YAML</button>
@@ -744,7 +770,7 @@
             const nodeText = p.nodeName ? `${p.nodeName}${p.podIP ? ' · ' + p.podIP : ''}` : 'Unscheduled';
 
             return `<tr>
-              <td><span class="cell-name">${escapeHTML(p.name)}</span><span class="cell-sub">${(p.containers || []).map((c) => escapeHTML(c.name)).join(', ')}</span></td>
+              <td><button class="clickable-name" type="button" data-action="pod-overview" data-ns="${escapeHTML(p.namespace)}" data-name="${escapeHTML(p.name)}">${escapeHTML(p.name)}</button><span class="cell-sub">${(p.containers || []).map((c) => escapeHTML(c.name)).join(', ')}</span></td>
               ${showNS ? `<td class="mono">${escapeHTML(p.namespace)}</td>` : ''}
               <td><span class="badge ${badgeCls}"><span class="status-dot"></span>${escapeHTML(st)}</span></td>
               <td class="mono">${p.readyCount}/${p.totalCount}</td>
@@ -753,6 +779,7 @@
               <td>${escapeHTML(formatAge(p.creationTimestamp))}</td>
               <td>
                 <div class="row-actions">
+                  <button class="btn btn-secondary btn-xs" type="button" data-action="pod-overview" data-ns="${escapeHTML(p.namespace)}" data-name="${escapeHTML(p.name)}">Overview</button>
                   <button class="btn btn-secondary btn-xs" type="button" data-action="logs" data-ns="${escapeHTML(p.namespace)}" data-name="${escapeHTML(p.name)}">Logs</button>
                   <button class="btn btn-ghost btn-xs" type="button" data-action="yaml" data-kind="pods" data-ns="${escapeHTML(p.namespace)}" data-name="${escapeHTML(p.name)}">YAML</button>
                   <button class="btn btn-ghost btn-xs" type="button" data-action="delete-pod" data-ns="${escapeHTML(p.namespace)}" data-name="${escapeHTML(p.name)}">Delete</button>
@@ -921,6 +948,8 @@
         const name = btn.getAttribute('data-name');
         if (action === 'yaml') openYAMLDrawer(kind, ns, name);
         else if (action === 'logs') openLogsDrawer(ns, name);
+        else if (action === 'pod-overview') openPodOverviewDrawer(ns, name);
+        else if (action === 'workload-logs') openWorkloadLogsDrawer(kind, ns, name);
         else if (action === 'secret') openSecretDrawer(ns, name);
         else if (action === 'configmap') openConfigMapDrawer(ns, name);
         else if (action === 'restart') openRestartModal(kind, ns, name);
@@ -951,17 +980,28 @@
   function closeDrawer() {
     closeLogStream();
     state.drawer.open = false;
+    state.drawer.yamlEditing = false;
+    state.drawer.secretEditing = false;
+    state.drawer.configMapEditing = false;
     el.drawerBackdrop.classList.add('hidden');
     el.inspectorDrawer.classList.add('hidden');
     el.drawerBody.innerHTML = '';
+  }
+
+  function isWorkloadKind(kind) {
+    return ['deployments', 'deploymentconfigs', 'statefulsets', 'daemonsets'].includes(kind);
   }
 
   function renderDrawerTabs() {
     const { kind, mode } = state.drawer;
     const tabs = [];
     if (kind === 'pods') {
+      tabs.push({ key: 'overview', label: 'Overview' });
       tabs.push({ key: 'logs', label: 'Pod Logs' });
       tabs.push({ key: 'yaml', label: 'Raw YAML' });
+    } else if (isWorkloadKind(kind)) {
+      tabs.push({ key: 'workload-logs', label: 'Aggregated Logs' });
+      tabs.push({ key: 'yaml', label: 'YAML' });
     } else if (kind === 'secrets') {
       tabs.push({ key: 'secret', label: 'Decoded Secret' });
       tabs.push({ key: 'yaml', label: 'Raw YAML' });
@@ -985,18 +1025,461 @@
         if (nextMode === state.drawer.mode) return;
         const { kind: k, namespace: ns, name: n } = state.drawer;
         if (nextMode === 'yaml') openYAMLDrawer(k, ns, n);
+        else if (nextMode === 'overview') openPodOverviewDrawer(ns, n);
         else if (nextMode === 'logs') openLogsDrawer(ns, n);
+        else if (nextMode === 'workload-logs') openWorkloadLogsDrawer(k, ns, n);
         else if (nextMode === 'secret') openSecretDrawer(ns, n);
         else if (nextMode === 'configmap') openConfigMapDrawer(ns, n);
       });
     });
   }
 
-  // --- YAML Viewer ---
+  // --- Pod Overview / Describe ---
+  async function openPodOverviewDrawer(namespace, name) {
+    openDrawerBase('overview', 'pods', namespace, name);
+    state.drawer.podOverview = null;
+    el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="muted-text">Loading Pod overview &amp; events...</p></div>`;
+
+    try {
+      const data = await apiFetch(
+        `/api/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/overview?context=${ctxParam()}`
+      );
+      state.drawer.podOverview = data;
+      renderPodOverview();
+    } catch (err) {
+      handleAPIError(err);
+      el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="form-error">${escapeHTML(err.message)}</p></div>`;
+    }
+  }
+
+  function renderPodOverview() {
+    const ov = state.drawer.podOverview;
+    if (!ov) return;
+
+    const st = ov.status || ov.phase || 'Unknown';
+    const stCls = st === 'Running' || st === 'Succeeded' || st === 'Completed'
+      ? 'badge-ok'
+      : st === 'Pending' || st === 'ContainerCreating' || st === 'Terminating'
+      ? 'badge-warn'
+      : 'badge-err';
+
+    const ownersText = (ov.ownerReferences || []).map((o) => `${o.kind}/${o.name}`).join(', ') || '—';
+
+    const conditionsHtml = (ov.conditions || []).length === 0
+      ? '<span class="muted-text">No conditions reported.</span>'
+      : ov.conditions
+          .map((c) => {
+            const cls = c.status === 'True' ? 'badge-ok' : 'badge-warn';
+            const title = c.message || c.reason || '';
+            return `<span class="badge ${cls}" title="${escapeHTML(title)}">${escapeHTML(c.type)}: ${escapeHTML(c.status)}</span>`;
+          })
+          .join('');
+
+    const containersHtml = (ov.containers || [])
+      .map((c) => {
+        const cBadge = c.ready
+          ? '<span class="badge badge-ok">Ready</span>'
+          : `<span class="badge ${c.state === 'Waiting' ? 'badge-err' : 'badge-warn'}">${escapeHTML(c.stateReason || c.state)}</span>`;
+
+        const crashHtml = c.lastStateReason || (c.exitCode !== undefined && c.exitCode !== null && c.exitCode !== 0)
+          ? `<div class="crash-callout">
+              <strong>Last Termination:</strong> ${escapeHTML(c.lastStateReason || c.stateReason || 'Terminated')}
+              ${c.lastExitCode !== undefined && c.lastExitCode !== null ? `(Exit Code <code>${c.lastExitCode}</code>)` : ''}
+              ${c.stateMessage ? ` · ${escapeHTML(c.stateMessage)}` : ''}
+            </div>`
+          : '';
+
+        const refsHtml = (c.envFromRefs || []).length > 0
+          ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <span class="meta-key">EnvFrom:</span>
+              ${c.envFromRefs
+                .map((r) => {
+                  const targetKind = r.kind === 'Secret' ? 'secrets' : 'configmaps';
+                  return `<button type="button" class="ref-link-btn" data-open-ref-kind="${targetKind}" data-open-ref-name="${escapeHTML(r.name)}">${escapeHTML(r.kind)}: ${escapeHTML(r.name)}</button>`;
+                })
+                .join('')}
+            </div>`
+          : '';
+
+        const mountsHtml = (c.volumeMounts || []).length > 0
+          ? `<div class="muted-text mono" style="font-size:11.5px;">Mounts: ${c.volumeMounts
+              .map((m) => `${escapeHTML(m.mountPath)} (${escapeHTML(m.name)}${m.readOnly ? ', ro' : ''})`)
+              .join(' · ')}</div>`
+          : '';
+
+        return `<div class="container-card">
+          <div class="container-card-header">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong class="mono">${escapeHTML(c.name)}</strong>
+              ${c.isInit ? '<span class="badge badge-neutral">Init</span>' : ''}
+              ${cBadge}
+              <span class="muted-text">Restarts: <strong>${c.restartCount}</strong></span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" data-ov-logs-container="${escapeHTML(c.name)}">View Logs</button>
+          </div>
+          <div class="container-card-body">
+            <div><span class="meta-key">Image</span> <span class="image-pill" title="${escapeHTML(c.image)}">${escapeHTML(c.image)}</span></div>
+            ${crashHtml}
+            <div class="container-meta-grid">
+              <div><span class="meta-key">CPU Req / Lim</span><div class="mono">${escapeHTML(c.cpuRequest || '—')} / ${escapeHTML(c.cpuLimit || '—')}</div></div>
+              <div><span class="meta-key">Memory Req / Lim</span><div class="mono">${escapeHTML(c.memoryRequest || '—')} / ${escapeHTML(c.memoryLimit || '—')}</div></div>
+              <div><span class="meta-key">Ports</span><div class="mono">${escapeHTML((c.ports || []).join(', ') || '—')}</div></div>
+              <div><span class="meta-key">Probes</span><div class="mono" style="font-size:11.5px;">${escapeHTML([c.livenessProbe ? 'L: ' + c.livenessProbe : '', c.readinessProbe ? 'R: ' + c.readinessProbe : ''].filter(Boolean).join(' · ') || '—')}</div></div>
+            </div>
+            ${refsHtml}
+            ${mountsHtml}
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    const volumesHtml = (ov.volumes || []).length === 0
+      ? '<span class="muted-text">No volumes mounted.</span>'
+      : `<div style="display:flex;flex-wrap:wrap;gap:6px;">${ov.volumes
+          .map((v) => {
+            if (v.refKind && v.refName) {
+              return `<button type="button" class="ref-link-btn" data-open-ref-kind="${escapeHTML(v.refKind)}" data-open-ref-name="${escapeHTML(v.refName)}">${escapeHTML(v.name)} → ${escapeHTML(v.type)}: ${escapeHTML(v.source)}</button>`;
+            }
+            return `<span class="badge badge-neutral mono">${escapeHTML(v.name)} (${escapeHTML(v.type)}${v.source ? ': ' + escapeHTML(v.source) : ''})</span>`;
+          })
+          .join('')}</div>`;
+
+    const eventsHtml = (ov.events || []).length === 0
+      ? '<p class="muted-text" style="margin:0;">No recent events recorded for this Pod.</p>'
+      : `<table class="resource-table" style="border:1px solid var(--border-default);border-radius:6px;overflow:hidden;">
+          <thead><tr><th>Type</th><th>Reason</th><th>Message</th><th>Count</th><th>Age</th></tr></thead>
+          <tbody>
+            ${ov.events
+              .map((ev) => `<tr>
+                <td><span class="badge ${ev.type === 'Warning' ? 'badge-warn' : 'badge-ok'}">${escapeHTML(ev.type)}</span></td>
+                <td class="mono"><strong>${escapeHTML(ev.reason)}</strong></td>
+                <td>${escapeHTML(ev.message)}</td>
+                <td>${ev.count}</td>
+                <td>${escapeHTML(formatAge(ev.lastTimestamp || ev.creationTimestamp))}</td>
+              </tr>`)
+              .join('')}
+          </tbody>
+        </table>`;
+
+    el.drawerBody.innerHTML = `
+      <div class="inspector-scroll">
+        <div class="overview-section">
+          <h3 class="overview-section-title">Summary</h3>
+          <div class="overview-grid">
+            <div class="overview-kv"><span class="meta-key">Status</span><div class="overview-kv-val"><span class="badge ${stCls}">${escapeHTML(st)}</span></div></div>
+            <div class="overview-kv"><span class="meta-key">Node</span><div class="overview-kv-val mono">${escapeHTML(ov.nodeName || 'Unscheduled')}</div></div>
+            <div class="overview-kv"><span class="meta-key">Pod IP / Host IP</span><div class="overview-kv-val mono">${escapeHTML(ov.podIP || '—')} / ${escapeHTML(ov.hostIP || '—')}</div></div>
+            <div class="overview-kv"><span class="meta-key">QoS Class</span><div class="overview-kv-val">${escapeHTML(ov.qosClass || '—')}</div></div>
+            <div class="overview-kv"><span class="meta-key">ServiceAccount</span><div class="overview-kv-val mono">${escapeHTML(ov.serviceAccount || 'default')}</div></div>
+            <div class="overview-kv"><span class="meta-key">Controlled By</span><div class="overview-kv-val mono">${escapeHTML(ownersText)}</div></div>
+            <div class="overview-kv"><span class="meta-key">Restart Policy</span><div class="overview-kv-val">${escapeHTML(ov.restartPolicy || '—')}</div></div>
+            <div class="overview-kv"><span class="meta-key">Age</span><div class="overview-kv-val">${escapeHTML(formatAge(ov.creationTimestamp))}</div></div>
+          </div>
+          <div class="condition-list">${conditionsHtml}</div>
+        </div>
+
+        <div class="overview-section">
+          <h3 class="overview-section-title">Containers (${(ov.containers || []).length})</h3>
+          ${containersHtml}
+        </div>
+
+        <div class="overview-section">
+          <h3 class="overview-section-title">Volumes</h3>
+          ${volumesHtml}
+        </div>
+
+        <div class="overview-section">
+          <h3 class="overview-section-title">Pod Events (${(ov.events || []).length})</h3>
+          ${eventsHtml}
+        </div>
+      </div>
+    `;
+
+    el.drawerBody.querySelectorAll('[data-ov-logs-container]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cname = btn.getAttribute('data-ov-logs-container');
+        openLogsDrawer(ov.namespace, ov.name, cname);
+      });
+    });
+
+    el.drawerBody.querySelectorAll('[data-open-ref-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rk = btn.getAttribute('data-open-ref-kind');
+        const rn = btn.getAttribute('data-open-ref-name');
+        if (rk === 'secrets') openSecretDrawer(ov.namespace, rn);
+        else if (rk === 'configmaps') openConfigMapDrawer(ov.namespace, rn);
+      });
+    });
+  }
+
+  // --- Workload Aggregated Logs ---
+  function podColorClass(podName) {
+    let hash = 0;
+    for (let i = 0; i < podName.length; i++) {
+      hash = (hash * 31 + podName.charCodeAt(i)) >>> 0;
+    }
+    return `pod-c${hash % 6}`;
+  }
+
+  function openWorkloadLogsDrawer(kind, namespace, name) {
+    openDrawerBase('workload-logs', kind, namespace, name);
+    state.drawer.aggPods = [];
+    state.drawer.aggSelectedPod = '';
+    state.drawer.logTailLines = 100;
+    state.drawer.logFollow = true;
+    state.drawer.logTimestamps = true;
+    state.drawer.logFilter = '';
+    state.drawer.logPaused = false;
+    state.drawer.logAutoScroll = true;
+    state.drawer.aggLogs = [];
+    state.drawer.aggPendingLogs = [];
+    state.drawer.logError = '';
+
+    renderWorkloadLogsShell();
+    startWorkloadLogStream();
+  }
+
+  function renderWorkloadLogsShell() {
+    const podOpts = [
+      `<option value="">All Pods (${state.drawer.aggPods.length || '…'})</option>`,
+      ...state.drawer.aggPods.map(
+        (p) =>
+          `<option value="${escapeHTML(p.name)}" ${p.name === state.drawer.aggSelectedPod ? 'selected' : ''}>${escapeHTML(p.name)} (${escapeHTML(p.status)})</option>`
+      ),
+    ].join('');
+
+    el.drawerBody.innerHTML = `
+      <div class="drawer-toolbar">
+        <div class="drawer-toolbar-group">
+          <select id="agg-pod-select" aria-label="Filter by Pod">${podOpts}</select>
+          <select id="agg-tail-select" aria-label="Tail lines per pod">
+            <option value="50" ${state.drawer.logTailLines === 50 ? 'selected' : ''}>Tail 50/pod</option>
+            <option value="100" ${state.drawer.logTailLines === 100 ? 'selected' : ''}>Tail 100/pod</option>
+            <option value="250" ${state.drawer.logTailLines === 250 ? 'selected' : ''}>Tail 250/pod</option>
+          </select>
+          <label class="checkbox-inline"><input id="agg-follow-chk" type="checkbox" ${state.drawer.logFollow ? 'checked' : ''} /> Follow</label>
+          <label class="checkbox-inline"><input id="agg-ts-chk" type="checkbox" ${state.drawer.logTimestamps ? 'checked' : ''} /> Timestamps</label>
+        </div>
+        <div class="drawer-toolbar-group">
+          <span id="log-status-badge" class="badge badge-neutral">Connecting...</span>
+        </div>
+      </div>
+      <div class="drawer-toolbar">
+        <div class="drawer-toolbar-group">
+          <input id="agg-filter-input" type="search" placeholder="Filter aggregated logs..." value="${escapeHTML(state.drawer.logFilter)}" />
+          <label class="checkbox-inline"><input id="agg-autoscroll-chk" type="checkbox" ${state.drawer.logAutoScroll ? 'checked' : ''} /> Auto-scroll</label>
+        </div>
+        <div class="drawer-toolbar-group">
+          <button id="agg-pause-btn" class="btn btn-secondary btn-xs" type="button">${state.drawer.logPaused ? 'Resume' : 'Pause'}</button>
+          <button id="agg-clear-btn" class="btn btn-secondary btn-xs" type="button">Clear</button>
+          <button id="agg-dl-btn" class="btn btn-secondary btn-xs" type="button">Download .log</button>
+        </div>
+      </div>
+      <div id="agg-log-terminal" class="terminal-pane"></div>
+    `;
+
+    document.getElementById('agg-pod-select').addEventListener('change', (e) => {
+      state.drawer.aggSelectedPod = e.target.value;
+      restartWorkloadLogStream();
+    });
+    document.getElementById('agg-tail-select').addEventListener('change', (e) => {
+      state.drawer.logTailLines = Number(e.target.value);
+      restartWorkloadLogStream();
+    });
+    document.getElementById('agg-follow-chk').addEventListener('change', (e) => {
+      state.drawer.logFollow = e.target.checked;
+      restartWorkloadLogStream();
+    });
+    document.getElementById('agg-ts-chk').addEventListener('change', (e) => {
+      state.drawer.logTimestamps = e.target.checked;
+      restartWorkloadLogStream();
+    });
+    document.getElementById('agg-filter-input').addEventListener('input', (e) => {
+      state.drawer.logFilter = e.target.value;
+      renderWorkloadLogLines();
+    });
+    document.getElementById('agg-autoscroll-chk').addEventListener('change', (e) => {
+      state.drawer.logAutoScroll = e.target.checked;
+    });
+    document.getElementById('agg-pause-btn').addEventListener('click', () => {
+      state.drawer.logPaused = !state.drawer.logPaused;
+      if (!state.drawer.logPaused && state.drawer.aggPendingLogs.length > 0) {
+        state.drawer.aggLogs.push(...state.drawer.aggPendingLogs);
+        if (state.drawer.aggLogs.length > 5000) state.drawer.aggLogs = state.drawer.aggLogs.slice(-5000);
+        state.drawer.aggPendingLogs = [];
+      }
+      document.getElementById('agg-pause-btn').textContent = state.drawer.logPaused ? 'Resume' : 'Pause';
+      updateLogStatusBadge();
+      renderWorkloadLogLines();
+    });
+    document.getElementById('agg-clear-btn').addEventListener('click', () => {
+      state.drawer.aggLogs = [];
+      state.drawer.aggPendingLogs = [];
+      renderWorkloadLogLines();
+    });
+    document.getElementById('agg-dl-btn').addEventListener('click', () => {
+      const content = state.drawer.aggLogs
+        .map((m) => `[${m.pod}${m.container ? '/' + m.container : ''}] ${m.line}`)
+        .join('\n');
+      downloadFile(`${state.drawer.name}-aggregated.log`, content);
+    });
+
+    renderWorkloadLogLines();
+  }
+
+  function restartWorkloadLogStream() {
+    state.drawer.aggLogs = [];
+    state.drawer.aggPendingLogs = [];
+    state.drawer.logError = '';
+    startWorkloadLogStream();
+  }
+
+  function startWorkloadLogStream() {
+    closeLogStream();
+    const { kind, namespace, name, aggSelectedPod, logTailLines, logFollow, logTimestamps } = state.drawer;
+    const params = new URLSearchParams({
+      context: state.currentContext,
+      tailLines: String(logTailLines),
+      follow: String(logFollow),
+      timestamps: String(logTimestamps),
+    });
+    if (aggSelectedPod) params.set('pod', aggSelectedPod);
+
+    state.drawer.logStatus = 'streaming';
+    updateLogStatusBadge();
+
+    const url = `/api/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/logs/stream?${params.toString()}`;
+    const es = new EventSource(url);
+    state.drawer.logEventSource = es;
+
+    es.addEventListener('meta', (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data);
+        state.drawer.aggPods = parsed.pods || [];
+        const sel = document.getElementById('agg-pod-select');
+        if (sel) {
+          sel.innerHTML = [
+            `<option value="">All Pods (${state.drawer.aggPods.length})</option>`,
+            ...state.drawer.aggPods.map(
+              (p) =>
+                `<option value="${escapeHTML(p.name)}" ${p.name === state.drawer.aggSelectedPod ? 'selected' : ''}>${escapeHTML(p.name)} (${escapeHTML(p.status)})</option>`
+            ),
+          ].join('');
+        }
+      } catch {
+        // Ignore malformed meta
+      }
+    });
+
+    es.addEventListener('log', (ev) => {
+      let entry = { pod: '', container: '', line: '' };
+      try {
+        entry = JSON.parse(ev.data);
+      } catch {
+        entry.line = ev.data || '';
+      }
+      if (state.drawer.logPaused) {
+        state.drawer.aggPendingLogs.push(entry);
+        if (state.drawer.aggPendingLogs.length > 5000) state.drawer.aggPendingLogs.shift();
+        updateLogStatusBadge();
+        return;
+      }
+      state.drawer.aggLogs.push(entry);
+      if (state.drawer.aggLogs.length > 5000) state.drawer.aggLogs.shift();
+      renderWorkloadLogLines();
+    });
+
+    es.addEventListener('done', (ev) => {
+      state.drawer.logStatus = 'done';
+      updateLogStatusBadge();
+      closeLogStream();
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        if (d.message && state.drawer.aggLogs.length === 0) {
+          state.drawer.logError = d.message;
+        }
+      } catch {
+        // ignore
+      }
+      renderWorkloadLogLines();
+    });
+
+    es.addEventListener('error', (ev) => {
+      if (ev.data) {
+        try {
+          const payload = JSON.parse(ev.data);
+          state.drawer.logError = payload.message || 'Aggregated log stream error';
+        } catch {
+          state.drawer.logError = 'Aggregated log stream failed';
+        }
+        state.drawer.logStatus = 'error';
+        updateLogStatusBadge();
+        closeLogStream();
+        renderWorkloadLogLines();
+      } else if (es.readyState === EventSource.CLOSED && state.drawer.logStatus === 'streaming') {
+        state.drawer.logStatus = 'done';
+        updateLogStatusBadge();
+      }
+    });
+  }
+
+  function renderWorkloadLogLines() {
+    const term = document.getElementById('agg-log-terminal');
+    if (!term) return;
+
+    if (state.drawer.logError) {
+      term.innerHTML = `<div class="terminal-empty" style="color: var(--term-err)">${escapeHTML(state.drawer.logError)}</div>`;
+      return;
+    }
+
+    const q = state.drawer.logFilter.trim().toLowerCase();
+    const filtered = q
+      ? state.drawer.aggLogs.filter(
+          (m) =>
+            (m.line || '').toLowerCase().includes(q) ||
+            (m.pod || '').toLowerCase().includes(q) ||
+            (m.container || '').toLowerCase().includes(q)
+        )
+      : state.drawer.aggLogs;
+
+    if (filtered.length === 0) {
+      term.innerHTML = `<div class="terminal-empty">${
+        state.drawer.aggLogs.length === 0 ? 'Waiting for logs from workload pods...' : 'No log lines match the current filter.'
+      }</div>`;
+      return;
+    }
+
+    term.innerHTML = filtered
+      .map((m, idx) => {
+        const line = m.line || '';
+        const cls = /\b(ERROR|FATAL|PANIC|EXCEPTION)\b/i.test(line)
+          ? 'log-line-err'
+          : /\b(WARN|WARNING)\b/i.test(line)
+          ? 'log-line-warn'
+          : '';
+        const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(.*)$/);
+        const content = tsMatch
+          ? `<span class="log-ts">${escapeHTML(tsMatch[1])}</span><span>${escapeHTML(tsMatch[2])}</span>`
+          : escapeHTML(line);
+        const podBadge = m.pod
+          ? `<span class="pod-tag ${podColorClass(m.pod)}" title="${escapeHTML(m.pod)}${m.container ? '/' + escapeHTML(m.container) : ''}">${escapeHTML(m.pod)}${m.container ? '/' + escapeHTML(m.container) : ''}</span>`
+          : '';
+        return `<div class="code-line ${cls}"><span class="line-num">${idx + 1}</span><span class="line-content">${podBadge}${content}</span></div>`;
+      })
+      .join('');
+
+    if (state.drawer.logAutoScroll && !state.drawer.logPaused) {
+      term.scrollTop = term.scrollHeight;
+    }
+  }
+
+  // --- YAML Viewer & Editor ---
   async function openYAMLDrawer(kind, namespace, name) {
     openDrawerBase('yaml', kind, namespace, name);
     state.drawer.yamlText = '';
     state.drawer.yamlSearch = '';
+    state.drawer.yamlEditing = false;
+    state.drawer.yamlDraft = '';
     el.drawerBody.innerHTML = `<div class="terminal-pane"><div class="terminal-empty">Loading YAML...</div></div>`;
 
     await fetchAndRenderYAML();
@@ -1009,6 +1492,7 @@
         `/api/yaml/${encodeURIComponent(kind)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}?context=${ctxParam()}&managedFields=${yamlManagedFields ? 'true' : 'false'}`
       );
       state.drawer.yamlText = data.yaml || '';
+      state.drawer.yamlEditing = false;
       renderYAMLView();
     } catch (err) {
       handleAPIError(err);
@@ -1017,6 +1501,63 @@
   }
 
   function renderYAMLView() {
+    const editable = state.drawer.kind !== 'events';
+
+    if (state.drawer.yamlEditing) {
+      el.drawerBody.innerHTML = `
+        <div class="drawer-toolbar">
+          <div class="drawer-toolbar-group">
+            <span class="badge badge-warn">Editing YAML</span>
+            <span class="muted-text">Changes will be previewed as a diff before applying.</span>
+          </div>
+          <div class="drawer-toolbar-group">
+            <button id="yaml-edit-cancel-btn" class="btn btn-secondary btn-xs" type="button">Cancel</button>
+            <button id="yaml-review-diff-btn" class="btn btn-primary btn-xs" type="button">Review Diff &amp; Apply</button>
+          </div>
+        </div>
+        <div class="yaml-editor-wrap">
+          <textarea id="yaml-editor-textarea" class="yaml-editor-textarea" spellcheck="false">${escapeHTML(state.drawer.yamlDraft)}</textarea>
+        </div>
+      `;
+
+      const ta = document.getElementById('yaml-editor-textarea');
+      ta.addEventListener('input', (e) => {
+        state.drawer.yamlDraft = e.target.value;
+      });
+      document.getElementById('yaml-edit-cancel-btn').addEventListener('click', () => {
+        state.drawer.yamlEditing = false;
+        renderYAMLView();
+      });
+      document.getElementById('yaml-review-diff-btn').addEventListener('click', () => {
+        if (state.drawer.yamlDraft === state.drawer.yamlText) {
+          showToast('No changes detected in YAML', 'info');
+          return;
+        }
+        const { kind, namespace, name } = state.drawer;
+        openDiffPreviewModal({
+          title: 'Review YAML Changes',
+          targetLabel: `${KIND_SINGULAR[kind] || kind}/${name} (${namespace})`,
+          beforeText: state.drawer.yamlText,
+          afterText: state.drawer.yamlDraft,
+          isSecret: false,
+          onApply: async () => {
+            const res = await apiFetch(
+              `/api/yaml/${encodeURIComponent(kind)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}?context=${ctxParam()}`,
+              {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ yaml: state.drawer.yamlDraft }),
+              }
+            );
+            showToast(res.message || 'YAML updated', 'ok');
+            await fetchAndRenderYAML();
+            await loadResources(true);
+          },
+        });
+      });
+      return;
+    }
+
     const search = state.drawer.yamlSearch.trim().toLowerCase();
     const lines = state.drawer.yamlText.split('\n');
     let matchCount = 0;
@@ -1040,6 +1581,7 @@
           ${search ? `<span class="muted-text">${matchCount} match(es)</span>` : ''}
         </div>
         <div class="drawer-toolbar-group">
+          ${editable ? '<button id="yaml-edit-btn" class="btn btn-primary btn-xs" type="button">Edit YAML</button>' : ''}
           <button id="yaml-copy-btn" class="btn btn-secondary btn-xs" type="button">Copy YAML</button>
           <button id="yaml-dl-btn" class="btn btn-secondary btn-xs" type="button">Download</button>
         </div>
@@ -1062,6 +1604,14 @@
         elAgain.setSelectionRange(pos, pos);
       }
     });
+    const editBtn = document.getElementById('yaml-edit-btn');
+    if (editBtn) {
+      editBtn.addEventListener('click', () => {
+        state.drawer.yamlEditing = true;
+        state.drawer.yamlDraft = state.drawer.yamlText;
+        renderYAMLView();
+      });
+    }
     document.getElementById('yaml-copy-btn').addEventListener('click', () => {
       copyToClipboard(state.drawer.yamlText, 'YAML copied to clipboard');
     });
@@ -1103,15 +1653,15 @@
   }
 
   // --- Pod Logs Streaming ---
-  function openLogsDrawer(namespace, name) {
+  function openLogsDrawer(namespace, name, preferredContainer = '') {
     openDrawerBase('logs', 'pods', namespace, name);
 
     const pod = state.items.find((p) => p.namespace === namespace && p.name === name && p.containers);
-    state.drawer.podMeta = pod || null;
-    const containers = pod && pod.containers ? pod.containers : [];
+    state.drawer.podMeta = pod || (state.drawer.podOverview && state.drawer.podOverview.name === name ? state.drawer.podOverview : null);
+    const containers = state.drawer.podMeta && state.drawer.podMeta.containers ? state.drawer.podMeta.containers : [];
     const primary = containers.find((c) => !c.isInit) || containers[0];
 
-    state.drawer.logContainer = primary ? primary.name : '';
+    state.drawer.logContainer = preferredContainer || (primary ? primary.name : '');
     state.drawer.logTailLines = 200;
     state.drawer.logFollow = true;
     state.drawer.logPrevious = false;
@@ -1317,8 +1867,11 @@
     const badge = document.getElementById('log-status-badge');
     if (!badge) return;
     if (state.drawer.logPaused) {
+      const bufCount = state.drawer.mode === 'workload-logs'
+        ? state.drawer.aggPendingLogs.length
+        : state.drawer.pendingLogs.length;
       badge.className = 'badge badge-warn';
-      badge.textContent = `Paused (${state.drawer.pendingLogs.length} buffered)`;
+      badge.textContent = `Paused (${bufCount} buffered)`;
       return;
     }
     switch (state.drawer.logStatus) {
@@ -1379,13 +1932,16 @@
     }
   }
 
-  // --- Secret Inspector ---
+  // --- Secret Inspector & Editor ---
   async function openSecretDrawer(namespace, name) {
     openDrawerBase('secret', 'secrets', namespace, name);
     state.drawer.secretData = null;
     state.drawer.secretRevealAll = false;
     state.drawer.secretRevealedKeys = new Set();
     state.drawer.secretSearch = '';
+    state.drawer.secretEditing = false;
+    state.drawer.secretDraft = {};
+    state.drawer.secretRemovedKeys = new Set();
 
     el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="muted-text">Decoding Secret keys in memory...</p></div>`;
     try {
@@ -1401,9 +1957,50 @@
     }
   }
 
+  function enterSecretEditMode() {
+    const entries = (state.drawer.secretData && state.drawer.secretData.entries) || [];
+    const draft = {};
+    entries.forEach((e) => {
+      if (!e.isBinary) draft[e.key] = e.value;
+    });
+    state.drawer.secretEditing = true;
+    state.drawer.secretDraft = draft;
+    state.drawer.secretRemovedKeys = new Set();
+    renderSecretShell();
+    renderSecretEntries();
+  }
+
   function renderSecretShell() {
     const data = state.drawer.secretData;
     if (!data) return;
+
+    if (state.drawer.secretEditing) {
+      el.drawerBody.innerHTML = `
+        <div class="drawer-toolbar">
+          <div class="drawer-toolbar-group">
+            <span class="badge badge-warn">Editing Secret</span>
+            <input id="secret-search" type="search" placeholder="Filter keys..." value="${escapeHTML(state.drawer.secretSearch)}" />
+          </div>
+          <div class="drawer-toolbar-group">
+            <button id="secret-edit-cancel-btn" class="btn btn-secondary btn-xs" type="button">Cancel</button>
+            <button id="secret-review-diff-btn" class="btn btn-primary btn-xs" type="button">Review Diff &amp; Apply</button>
+          </div>
+        </div>
+        <div id="secret-scroll" class="inspector-scroll"></div>
+      `;
+
+      document.getElementById('secret-search').addEventListener('input', (e) => {
+        state.drawer.secretSearch = e.target.value;
+        renderSecretEntries();
+      });
+      document.getElementById('secret-edit-cancel-btn').addEventListener('click', () => {
+        state.drawer.secretEditing = false;
+        renderSecretShell();
+        renderSecretEntries();
+      });
+      document.getElementById('secret-review-diff-btn').addEventListener('click', reviewSecretDiff);
+      return;
+    }
 
     el.drawerBody.innerHTML = `
       <div class="drawer-toolbar">
@@ -1413,6 +2010,7 @@
           <input id="secret-search" type="search" placeholder="Filter keys..." value="${escapeHTML(state.drawer.secretSearch)}" />
         </div>
         <div class="drawer-toolbar-group">
+          <button id="secret-edit-btn" class="btn btn-primary btn-xs" type="button">Edit Secret</button>
           <button id="secret-reveal-all-btn" class="btn btn-secondary btn-xs" type="button">${
             state.drawer.secretRevealAll ? 'Mask All' : 'Reveal All'
           }</button>
@@ -1426,6 +2024,8 @@
       renderSecretEntries();
     });
 
+    document.getElementById('secret-edit-btn').addEventListener('click', enterSecretEditMode);
+
     document.getElementById('secret-reveal-all-btn').addEventListener('click', () => {
       state.drawer.secretRevealAll = !state.drawer.secretRevealAll;
       if (!state.drawer.secretRevealAll) {
@@ -1438,6 +2038,84 @@
     });
   }
 
+  function formatKVMapForDiff(mapObj, masked = false) {
+    const keys = Object.keys(mapObj).sort();
+    return keys
+      .map((k) => {
+        const val = mapObj[k] ?? '';
+        if (masked) {
+          return `${k}: •••••••• (${val.length} chars)`;
+        }
+        if (val.includes('\n')) {
+          const indented = val
+            .split('\n')
+            .map((l) => `  ${l}`)
+            .join('\n');
+          return `${k}: |\n${indented}`;
+        }
+        return `${k}: ${val}`;
+      })
+      .join('\n');
+  }
+
+  function reviewSecretDiff() {
+    const data = state.drawer.secretData;
+    if (!data) return;
+
+    const origMap = {};
+    (data.entries || []).forEach((e) => {
+      if (!e.isBinary) origMap[e.key] = e.value;
+    });
+    const nextMap = { ...state.drawer.secretDraft };
+
+    const origPlain = formatKVMapForDiff(origMap, false);
+    const nextPlain = formatKVMapForDiff(nextMap, false);
+    if (origPlain === nextPlain && state.drawer.secretRemovedKeys.size === 0) {
+      showToast('No changes detected in Secret', 'info');
+      return;
+    }
+
+    const origMasked = formatKVMapForDiff(origMap, true);
+    const nextMasked = formatKVMapForDiff(nextMap, true);
+
+    const changedEntries = {};
+    Object.keys(nextMap).forEach((k) => {
+      if (origMap[k] !== nextMap[k]) {
+        changedEntries[k] = nextMap[k];
+      }
+    });
+    const removeKeys = Array.from(state.drawer.secretRemovedKeys);
+    Object.keys(origMap).forEach((k) => {
+      if (!(k in nextMap) && !removeKeys.includes(k)) {
+        removeKeys.push(k);
+      }
+    });
+
+    const { namespace, name } = state.drawer;
+    openDiffPreviewModal({
+      title: 'Review Secret Changes',
+      targetLabel: `Secret/${name} (${namespace})`,
+      beforeText: origPlain,
+      afterText: nextPlain,
+      beforeMaskedText: origMasked,
+      afterMaskedText: nextMasked,
+      isSecret: true,
+      onApply: async () => {
+        const res = await apiFetch(
+          `/api/secrets/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/data?context=${ctxParam()}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ entries: changedEntries, removeKeys }),
+          }
+        );
+        showToast(res.message || 'Secret updated', 'ok');
+        await openSecretDrawer(namespace, name);
+        await loadResources(true);
+      },
+    });
+  }
+
   function renderSecretEntries() {
     const data = state.drawer.secretData;
     const scrollEl = document.getElementById('secret-scroll');
@@ -1445,9 +2123,75 @@
     if (!data || !scrollEl) return;
 
     const prevScrollTop = scrollEl.scrollTop;
+    const q = state.drawer.secretSearch.trim().toLowerCase();
+
+    if (state.drawer.secretEditing) {
+      const draftKeys = Object.keys(state.drawer.secretDraft).sort();
+      const filteredKeys = q ? draftKeys.filter((k) => k.toLowerCase().includes(q)) : draftKeys;
+
+      const addBoxHtml = `
+        <div class="kv-add-card">
+          <div class="kv-add-row">
+            <input id="secret-new-key" class="kv-edit-input" type="text" placeholder="NEW_SECRET_KEY" />
+            <button id="secret-add-key-btn" class="btn btn-secondary btn-xs" type="button">+ Add Key</button>
+            <span class="muted-text" style="font-size:12px;">Values are auto Base64-encoded on save.</span>
+          </div>
+        </div>
+      `;
+
+      const cardsHtml = filteredKeys
+        .map(
+          (k) => `<div class="kv-card">
+            <div class="kv-card-header">
+              <span class="kv-key">${escapeHTML(k)}</span>
+              <div class="kv-meta">
+                <button class="btn btn-ghost btn-xs" type="button" data-secret-remove="${escapeHTML(k)}">Remove</button>
+              </div>
+            </div>
+            <textarea class="kv-edit-textarea" data-secret-input="${escapeHTML(k)}" spellcheck="false">${escapeHTML(state.drawer.secretDraft[k])}</textarea>
+          </div>`
+        )
+        .join('');
+
+      scrollEl.innerHTML = addBoxHtml + (cardsHtml || '<p class="muted-text">No editable text keys.</p>');
+      scrollEl.scrollTop = prevScrollTop;
+
+      document.getElementById('secret-add-key-btn').addEventListener('click', () => {
+        const keyInput = document.getElementById('secret-new-key');
+        const newKey = keyInput.value.trim();
+        if (!newKey) {
+          showToast('Enter a key name first', 'error');
+          return;
+        }
+        if (newKey in state.drawer.secretDraft) {
+          showToast(`Key "${newKey}" already exists`, 'error');
+          return;
+        }
+        state.drawer.secretDraft[newKey] = '';
+        state.drawer.secretRemovedKeys.delete(newKey);
+        renderSecretEntries();
+      });
+
+      scrollEl.querySelectorAll('[data-secret-input]').forEach((ta) => {
+        ta.addEventListener('input', (e) => {
+          const k = ta.getAttribute('data-secret-input');
+          state.drawer.secretDraft[k] = e.target.value;
+        });
+      });
+
+      scrollEl.querySelectorAll('[data-secret-remove]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const k = btn.getAttribute('data-secret-remove');
+          delete state.drawer.secretDraft[k];
+          state.drawer.secretRemovedKeys.add(k);
+          renderSecretEntries();
+        });
+      });
+      return;
+    }
+
     const entries = data.entries || [];
     const allRevealed = state.drawer.secretRevealAll;
-    const q = state.drawer.secretSearch.trim().toLowerCase();
 
     const filtered = q
       ? entries.filter((entry) => {
@@ -1519,11 +2263,13 @@
     });
   }
 
-  // --- ConfigMap Inspector ---
+  // --- ConfigMap Inspector & Editor ---
   async function openConfigMapDrawer(namespace, name) {
     openDrawerBase('configmap', 'configmaps', namespace, name);
     state.drawer.configMapData = null;
     state.drawer.configMapSearch = '';
+    state.drawer.configMapEditing = false;
+    state.drawer.configMapDraft = {};
     el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="muted-text">Loading ConfigMap entries...</p></div>`;
 
     try {
@@ -1539,15 +2285,58 @@
     }
   }
 
+  function enterConfigMapEditMode() {
+    const entries = (state.drawer.configMapData && state.drawer.configMapData.entries) || [];
+    const draft = {};
+    entries.forEach((e) => {
+      if (!e.isBinary) draft[e.key] = e.value;
+    });
+    state.drawer.configMapEditing = true;
+    state.drawer.configMapDraft = draft;
+    renderConfigMapShell();
+    renderConfigMapEntries();
+  }
+
   function renderConfigMapShell() {
     const data = state.drawer.configMapData;
     if (!data) return;
+
+    if (state.drawer.configMapEditing) {
+      el.drawerBody.innerHTML = `
+        <div class="drawer-toolbar">
+          <div class="drawer-toolbar-group">
+            <span class="badge badge-warn">Editing ConfigMap</span>
+            <input id="cm-search" type="search" placeholder="Filter keys..." value="${escapeHTML(state.drawer.configMapSearch)}" />
+          </div>
+          <div class="drawer-toolbar-group">
+            <button id="cm-edit-cancel-btn" class="btn btn-secondary btn-xs" type="button">Cancel</button>
+            <button id="cm-review-diff-btn" class="btn btn-primary btn-xs" type="button">Review Diff &amp; Apply</button>
+          </div>
+        </div>
+        <div id="cm-scroll" class="inspector-scroll"></div>
+      `;
+
+      document.getElementById('cm-search').addEventListener('input', (e) => {
+        state.drawer.configMapSearch = e.target.value;
+        renderConfigMapEntries();
+      });
+      document.getElementById('cm-edit-cancel-btn').addEventListener('click', () => {
+        state.drawer.configMapEditing = false;
+        renderConfigMapShell();
+        renderConfigMapEntries();
+      });
+      document.getElementById('cm-review-diff-btn').addEventListener('click', reviewConfigMapDiff);
+      return;
+    }
 
     el.drawerBody.innerHTML = `
       <div class="drawer-toolbar">
         <div class="drawer-toolbar-group">
           <span id="cm-count-label" class="muted-text"></span>
           <input id="cm-search" type="search" placeholder="Filter keys or values..." value="${escapeHTML(state.drawer.configMapSearch)}" />
+        </div>
+        <div class="drawer-toolbar-group">
+          <button id="cm-edit-btn" class="btn btn-primary btn-xs" type="button">Edit ConfigMap</button>
         </div>
       </div>
       <div id="cm-scroll" class="inspector-scroll"></div>
@@ -1556,6 +2345,47 @@
     document.getElementById('cm-search').addEventListener('input', (e) => {
       state.drawer.configMapSearch = e.target.value;
       renderConfigMapEntries();
+    });
+    document.getElementById('cm-edit-btn').addEventListener('click', enterConfigMapEditMode);
+  }
+
+  function reviewConfigMapDiff() {
+    const data = state.drawer.configMapData;
+    if (!data) return;
+
+    const origMap = {};
+    (data.entries || []).forEach((e) => {
+      if (!e.isBinary) origMap[e.key] = e.value;
+    });
+    const nextMap = { ...state.drawer.configMapDraft };
+
+    const beforeText = formatKVMapForDiff(origMap, false);
+    const afterText = formatKVMapForDiff(nextMap, false);
+    if (beforeText === afterText) {
+      showToast('No changes detected in ConfigMap', 'info');
+      return;
+    }
+
+    const { namespace, name } = state.drawer;
+    openDiffPreviewModal({
+      title: 'Review ConfigMap Changes',
+      targetLabel: `ConfigMap/${name} (${namespace})`,
+      beforeText,
+      afterText,
+      isSecret: false,
+      onApply: async () => {
+        const res = await apiFetch(
+          `/api/configmaps/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/data?context=${ctxParam()}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ data: nextMap }),
+          }
+        );
+        showToast(res.message || 'ConfigMap updated', 'ok');
+        await openConfigMapDrawer(namespace, name);
+        await loadResources(true);
+      },
     });
   }
 
@@ -1566,8 +2396,71 @@
     if (!data || !scrollEl) return;
 
     const prevScrollTop = scrollEl.scrollTop;
-    const entries = data.entries || [];
     const q = state.drawer.configMapSearch.trim().toLowerCase();
+
+    if (state.drawer.configMapEditing) {
+      const draftKeys = Object.keys(state.drawer.configMapDraft).sort();
+      const filteredKeys = q ? draftKeys.filter((k) => k.toLowerCase().includes(q)) : draftKeys;
+
+      const addBoxHtml = `
+        <div class="kv-add-card">
+          <div class="kv-add-row">
+            <input id="cm-new-key" class="kv-edit-input" type="text" placeholder="new-key.yaml or KEY_NAME" />
+            <button id="cm-add-key-btn" class="btn btn-secondary btn-xs" type="button">+ Add Key</button>
+          </div>
+        </div>
+      `;
+
+      const cardsHtml = filteredKeys
+        .map(
+          (k) => `<div class="kv-card">
+            <div class="kv-card-header">
+              <span class="kv-key">${escapeHTML(k)}</span>
+              <div class="kv-meta">
+                <button class="btn btn-ghost btn-xs" type="button" data-cm-remove="${escapeHTML(k)}">Remove</button>
+              </div>
+            </div>
+            <textarea class="kv-edit-textarea" data-cm-input="${escapeHTML(k)}" spellcheck="false">${escapeHTML(state.drawer.configMapDraft[k])}</textarea>
+          </div>`
+        )
+        .join('');
+
+      scrollEl.innerHTML = addBoxHtml + (cardsHtml || '<p class="muted-text">No ConfigMap keys yet.</p>');
+      scrollEl.scrollTop = prevScrollTop;
+
+      document.getElementById('cm-add-key-btn').addEventListener('click', () => {
+        const keyInput = document.getElementById('cm-new-key');
+        const newKey = keyInput.value.trim();
+        if (!newKey) {
+          showToast('Enter a key name first', 'error');
+          return;
+        }
+        if (newKey in state.drawer.configMapDraft) {
+          showToast(`Key "${newKey}" already exists`, 'error');
+          return;
+        }
+        state.drawer.configMapDraft[newKey] = '';
+        renderConfigMapEntries();
+      });
+
+      scrollEl.querySelectorAll('[data-cm-input]').forEach((ta) => {
+        ta.addEventListener('input', (e) => {
+          const k = ta.getAttribute('data-cm-input');
+          state.drawer.configMapDraft[k] = e.target.value;
+        });
+      });
+
+      scrollEl.querySelectorAll('[data-cm-remove]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const k = btn.getAttribute('data-cm-remove');
+          delete state.drawer.configMapDraft[k];
+          renderConfigMapEntries();
+        });
+      });
+      return;
+    }
+
+    const entries = data.entries || [];
 
     const filtered = q
       ? entries.filter(
@@ -1614,6 +2507,150 @@
         if (entry) copyToClipboard(entry.value, `Copied ${k}`);
       });
     });
+  }
+
+  // --- Unified Line Diff Engine & Diff Preview Modal ---
+  function computeLineDiff(beforeText, afterText) {
+    const a = beforeText === '' ? [] : beforeText.split('\n');
+    const b = afterText === '' ? [] : afterText.split('\n');
+    const m = a.length;
+    const n = b.length;
+
+    // For very large files, fall back to simple prefix/suffix diff to keep UI snappy.
+    if (m * n > 250000) {
+      const out = [];
+      let i = 0;
+      while (i < m && i < n && a[i] === b[i]) {
+        out.push({ type: 'ctx', text: a[i] });
+        i++;
+      }
+      for (let x = i; x < m; x++) out.push({ type: 'del', text: a[x] });
+      for (let y = i; y < n; y++) out.push({ type: 'add', text: b[y] });
+      return out;
+    }
+
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+        }
+      }
+    }
+
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        ops.push({ type: 'ctx', text: a[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', text: a[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', text: b[j] });
+        j++;
+      }
+    }
+    while (i < m) ops.push({ type: 'del', text: a[i++] });
+    while (j < n) ops.push({ type: 'add', text: b[j++] });
+    return ops;
+  }
+
+  function openDiffPreviewModal(config) {
+    state.pendingDiff = config;
+    el.diffTitle.textContent = config.title || 'Review Changes (Diff Preview)';
+    el.diffTargetLabel.textContent = config.targetLabel || '';
+    el.diffErrorMsg.classList.add('hidden');
+    el.diffErrorMsg.textContent = '';
+    el.diffApplyBtn.disabled = false;
+    el.diffApplyBtn.textContent = 'Apply Changes';
+
+    if (config.isSecret) {
+      el.diffSecretToggleWrap.classList.remove('hidden');
+      el.diffSecretPlaintextChk.checked = false;
+    } else {
+      el.diffSecretToggleWrap.classList.add('hidden');
+    }
+
+    renderDiffPreviewBody();
+    el.diffBackdrop.classList.remove('hidden');
+  }
+
+  function closeDiffPreviewModal() {
+    state.pendingDiff = null;
+    el.diffBackdrop.classList.add('hidden');
+  }
+
+  function renderDiffPreviewBody() {
+    const cfg = state.pendingDiff;
+    if (!cfg) return;
+
+    const useMasked = cfg.isSecret && !el.diffSecretPlaintextChk.checked;
+    const before = useMasked && cfg.beforeMaskedText !== undefined ? cfg.beforeMaskedText : cfg.beforeText;
+    const after = useMasked && cfg.afterMaskedText !== undefined ? cfg.afterMaskedText : cfg.afterText;
+
+    const ops = computeLineDiff(before, after);
+    let additions = 0;
+    let deletions = 0;
+    ops.forEach((o) => {
+      if (o.type === 'add') additions++;
+      else if (o.type === 'del') deletions++;
+    });
+
+    el.diffStats.innerHTML = `<span class="diff-stats-add">+${additions} additions</span><span class="diff-stats-del">−${deletions} deletions</span>`;
+
+    // Show changed lines with 3 lines of surrounding context
+    const keep = new Array(ops.length).fill(false);
+    ops.forEach((o, idx) => {
+      if (o.type !== 'ctx') {
+        for (let k = Math.max(0, idx - 3); k <= Math.min(ops.length - 1, idx + 3); k++) {
+          keep[k] = true;
+        }
+      }
+    });
+
+    const rows = [];
+    let skipped = false;
+    for (let idx = 0; idx < ops.length; idx++) {
+      if (!keep[idx]) {
+        if (!skipped) {
+          rows.push('<div class="diff-sep">··· unchanged lines hidden ···</div>');
+          skipped = true;
+        }
+        continue;
+      }
+      skipped = false;
+      const o = ops[idx];
+      const cls = o.type === 'add' ? 'diff-add' : o.type === 'del' ? 'diff-del' : 'diff-ctx';
+      const sym = o.type === 'add' ? '+' : o.type === 'del' ? '−' : ' ';
+      rows.push(`<div class="diff-line ${cls}"><span class="diff-gutter">${sym}</span><span class="line-content">${escapeHTML(o.text) || '&nbsp;'}</span></div>`);
+    }
+
+    el.diffPreviewBody.innerHTML = rows.length > 0
+      ? rows.join('')
+      : '<div class="terminal-empty">No textual differences detected (values may only differ in plaintext; toggle "Show plaintext values" if editing a Secret).</div>';
+  }
+
+  async function applyPendingDiff() {
+    const cfg = state.pendingDiff;
+    if (!cfg || !cfg.onApply) return;
+    el.diffErrorMsg.classList.add('hidden');
+    el.diffApplyBtn.disabled = true;
+    el.diffApplyBtn.textContent = 'Applying...';
+    try {
+      await cfg.onApply();
+      closeDiffPreviewModal();
+    } catch (err) {
+      el.diffErrorMsg.textContent = err.message || 'Failed to apply changes';
+      el.diffErrorMsg.classList.remove('hidden');
+      el.diffApplyBtn.disabled = false;
+      el.diffApplyBtn.textContent = 'Apply Changes';
+    }
   }
 
   // --- Operational Action Modals ---
@@ -2005,13 +3042,20 @@
     el.tokenCloseBtn.addEventListener('click', closeTokenModal);
     el.tokenCancelBtn.addEventListener('click', closeTokenModal);
 
+    // Diff Preview Modal
+    el.diffCloseBtn.addEventListener('click', closeDiffPreviewModal);
+    el.diffCancelBtn.addEventListener('click', closeDiffPreviewModal);
+    el.diffApplyBtn.addEventListener('click', applyPendingDiff);
+    el.diffSecretPlaintextChk.addEventListener('change', renderDiffPreviewBody);
+
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
       const tag = (document.activeElement && document.activeElement.tagName) || '';
       const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
       if (e.key === 'Escape') {
-        if (!el.confirmBackdrop.classList.contains('hidden')) closeConfirmModal();
+        if (!el.diffBackdrop.classList.contains('hidden')) closeDiffPreviewModal();
+        else if (!el.confirmBackdrop.classList.contains('hidden')) closeConfirmModal();
         else if (!el.scaleBackdrop.classList.contains('hidden')) closeScaleModal();
         else if (!el.tokenBackdrop.classList.contains('hidden')) closeTokenModal();
         else if (state.drawer.open) closeDrawer();

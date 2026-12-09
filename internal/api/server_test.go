@@ -358,3 +358,177 @@ func TestAPIOCTokenCSRFAndSlashContextNames(t *testing.T) {
 		t.Fatalf("slash context deployments status = %d, want 200", rDep.StatusCode)
 	}
 }
+
+func TestAPIWorkloadAggregatedLogs(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	// 1. List workload pods
+	resp, err := http.Get(ts.URL + "/api/workloads/deployments/payments-prod/payment-gateway/pods?context=ocp-prod-jakarta")
+	if err != nil {
+		t.Fatalf("GET workload pods: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var podRes struct {
+		Pods []kube.PodItem `json:"pods"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&podRes)
+	if len(podRes.Pods) != 2 {
+		t.Fatalf("expected 2 pods for payment-gateway, got %d", len(podRes.Pods))
+	}
+
+	// 2. Aggregated SSE log stream (finite)
+	logResp, err := http.Get(ts.URL + "/api/workloads/deployments/payments-prod/payment-gateway/logs/stream?context=ocp-prod-jakarta&follow=false")
+	if err != nil {
+		t.Fatalf("GET aggregated logs: %v", err)
+	}
+	raw, _ := io.ReadAll(logResp.Body)
+	logResp.Body.Close()
+	body := string(raw)
+	for _, want := range []string{
+		"event: meta",
+		"payment-gateway-7d9c6b4f8-k9x2p",
+		"payment-gateway-7d9c6b4f8-m4q8v",
+		"event: log",
+		"event: done",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("aggregated log SSE missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestAPIPodOverview(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	resp, err := http.Get(ts.URL + "/api/pods/payments-prod/settlement-worker-64b8d9c5b-r2t7w/overview?context=ocp-prod-jakarta")
+	if err != nil {
+		t.Fatalf("GET pod overview: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	var ov kube.PodOverviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.Status != "CrashLoopBackOff" {
+		t.Fatalf("status = %q, want CrashLoopBackOff", ov.Status)
+	}
+	if len(ov.Containers) != 1 || ov.Containers[0].LastStateReason != "OOMKilled" {
+		t.Fatalf("expected OOMKilled lastStateReason, got %+v", ov.Containers)
+	}
+	if ov.Containers[0].LastExitCode == nil || *ov.Containers[0].LastExitCode != 137 {
+		t.Fatalf("expected LastExitCode=137, got %+v", ov.Containers[0].LastExitCode)
+	}
+	if len(ov.Volumes) < 2 {
+		t.Fatalf("expected volumes populated, got %+v", ov.Volumes)
+	}
+	if len(ov.Events) == 0 || ov.Events[0].Reason != "BackOff" {
+		t.Fatalf("expected pod-specific BackOff event, got %+v", ov.Events)
+	}
+}
+
+func TestAPIUpdateYAMLConfigMapAndSecret(t *testing.T) {
+	ts, _, _ := setupTestAPI(t)
+
+	putJSON := func(path string, payload any) *http.Response {
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", path, err)
+		}
+		return r
+	}
+
+	// 1. Update ConfigMap data
+	rCM := putJSON("/api/configmaps/payments-prod/feature-flags/data?context=ocp-prod-jakarta", map[string]any{
+		"data": map[string]string{
+			"ENABLE_QRIS_V2":   "true",
+			"MAINTENANCE_MODE": "true",
+			"NEW_FLAG":         "enabled",
+		},
+	})
+	rCM.Body.Close()
+	if rCM.StatusCode != http.StatusOK {
+		t.Fatalf("PUT configmap status = %d", rCM.StatusCode)
+	}
+	cmGet, _ := http.Get(ts.URL + "/api/configmaps/payments-prod/feature-flags/detail?context=ocp-prod-jakarta")
+	var cmDetail kube.ConfigMapDetailResponse
+	_ = json.NewDecoder(cmGet.Body).Decode(&cmDetail)
+	cmGet.Body.Close()
+	foundNewFlag := false
+	for _, e := range cmDetail.Entries {
+		if e.Key == "NEW_FLAG" && e.Value == "enabled" {
+			foundNewFlag = true
+		}
+	}
+	if !foundNewFlag {
+		t.Fatalf("updated ConfigMap missing NEW_FLAG: %+v", cmDetail.Entries)
+	}
+
+	// 2. Update Secret data (update DB_PORT, add NEW_TOKEN, remove SMTP_API_KEY)
+	rSec := putJSON("/api/secrets/payments-prod/payment-db-credentials/data?context=ocp-prod-jakarta", map[string]any{
+		"entries": map[string]string{
+			"DB_PORT":   "6432",
+			"NEW_TOKEN": "tok-live-999",
+		},
+		"removeKeys": []string{"SMTP_API_KEY"},
+	})
+	rSec.Body.Close()
+	if rSec.StatusCode != http.StatusOK {
+		t.Fatalf("PUT secret status = %d", rSec.StatusCode)
+	}
+	secGet, _ := http.Get(ts.URL + "/api/secrets/payments-prod/payment-db-credentials/decoded?context=ocp-prod-jakarta")
+	var secDec kube.SecretDecodedResponse
+	_ = json.NewDecoder(secGet.Body).Decode(&secDec)
+	secGet.Body.Close()
+	var gotPort, gotNew string
+	hasSMTP := false
+	for _, e := range secDec.Entries {
+		if e.Key == "DB_PORT" {
+			gotPort = e.Value
+		}
+		if e.Key == "NEW_TOKEN" {
+			gotNew = e.Value
+		}
+		if e.Key == "SMTP_API_KEY" {
+			hasSMTP = true
+		}
+	}
+	if gotPort != "6432" || gotNew != "tok-live-999" || hasSMTP {
+		t.Fatalf("unexpected secret state after update: port=%q new=%q hasSMTP=%v", gotPort, gotNew, hasSMTP)
+	}
+
+	// 3. Update Resource YAML (ConfigMap) & verify mismatch rejection
+	yGet, _ := http.Get(ts.URL + "/api/yaml/configmaps/payments-prod/feature-flags?context=ocp-prod-jakarta")
+	var yObj kube.YAMLResponse
+	_ = json.NewDecoder(yGet.Body).Decode(&yObj)
+	yGet.Body.Close()
+
+	editedYAML := strings.Replace(yObj.YAML, "NEW_FLAG: enabled", "NEW_FLAG: yaml-edited", 1)
+	rYAML := putJSON("/api/yaml/configmaps/payments-prod/feature-flags?context=ocp-prod-jakarta", map[string]any{
+		"yaml": editedYAML,
+	})
+	rYAML.Body.Close()
+	if rYAML.StatusCode != http.StatusOK {
+		t.Fatalf("PUT yaml status = %d", rYAML.StatusCode)
+	}
+
+	// Reject mismatched metadata.name
+	badYAML := strings.Replace(editedYAML, "name: feature-flags", "name: wrong-name", 1)
+	rBad := putJSON("/api/yaml/configmaps/payments-prod/feature-flags?context=ocp-prod-jakarta", map[string]any{
+		"yaml": badYAML,
+	})
+	rBad.Body.Close()
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched metadata.name, got %d", rBad.StatusCode)
+	}
+}
+

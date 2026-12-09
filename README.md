@@ -3,13 +3,13 @@
 **OC-Lite** adalah web app lokal ringan (*Aptakube Lite* untuk **OpenShift** dan **Kubernetes**) yang ditulis menggunakan Go (`net/http` + `k8s.io/client-go`) dengan antarmuka web tertanam (*single binary*).
 
 Dirancang khusus untuk kebutuhan operasional harian tanpa harus menginstal agen atau CRD apa pun di cluster:
-- **Rollout Restart** (`Deployment`, `DeploymentConfig` via `/instantiate`, `StatefulSet`, `DaemonSet`)
-- **Scale Replicas** (`Deployment`, `DeploymentConfig`, `StatefulSet`)
+- **Rollout Restart & Scale** (`Deployment`, `DeploymentConfig` via `/instantiate`, `StatefulSet`, `DaemonSet`)
+- **Deployment / Workload Aggregated Logs** — streaming log dari semua replica Pod milik suatu workload secara bersamaan dengan label warna per Pod dan filter per Pod
+- **Pod Overview / Describe** — ringkasan status, Node/IP, QoS, kondisi Pod, alasan crash terakhir (`OOMKilled` / exit code), CPU/Memory requests & limits, probes, referensi Secret/ConfigMap yang bisa diklik, dan Events khusus Pod
 - **Live Pod Logs Streaming** via SSE (pilih container/initContainer, tail lines, follow, previous crash log, filter teks, pause/resume, download `.log`)
-- **View YAML** dengan *syntax highlighting*, pencarian baris, toggle sembunyikan `managedFields`, salin & unduh `.yaml`
-- **View Secret** (otomatis decode Base64 di memori, **tersamarkan / masked secara default**, tombol Show/Hide per key atau Reveal All)
-- **Inspect ConfigMap, Routes (OpenShift), Services, & Events**
-- **Delete Pod** dengan modal konfirmasi
+- **View & Edit YAML + Diff Preview** — *syntax highlighting*, pencarian baris, toggle sembunyikan `managedFields`, edit YAML langsung dengan pratinjau diff (Before vs After) sebelum apply
+- **View & Edit Secret + Diff Preview** — otomatis decode Base64 di memori, **tersamarkan / masked secara default**, pencarian key, tambah/ubah/hapus key dengan pratinjau diff (tersamarkan secara default) dan auto-encode Base64 saat simpan
+- **View & Edit ConfigMap + Diff Preview**, **Routes (OpenShift)**, **Services**, **Events**, & **Delete Pod**
 
 ---
 
