@@ -115,6 +115,9 @@
     pendingScale: null,
     pendingDiff: null,
     tokenModalTab: 'paste', // paste | manual
+    theme: document.documentElement.getAttribute('data-theme') || 'light',
+    cmdkItems: [],
+    cmdkActiveIndex: 0,
   };
 
   // --- DOM Cache ---
@@ -125,16 +128,24 @@
     namespaceSelect: document.getElementById('namespace-select'),
     manualNsForm: document.getElementById('manual-ns-form'),
     manualNsInput: document.getElementById('manual-ns-input'),
+    cmdkTriggerBtn: document.getElementById('cmdk-trigger-btn'),
     autoRefreshSelect: document.getElementById('auto-refresh-select'),
     refreshBtn: document.getElementById('refresh-btn'),
     reloadKubeconfigBtn: document.getElementById('reload-kubeconfig-btn'),
+    themeToggleBtn: document.getElementById('theme-toggle-btn'),
     addTokenBtn: document.getElementById('add-token-btn'),
 
     sidebar: document.getElementById('sidebar'),
     sidebarBackdrop: document.getElementById('sidebar-backdrop'),
     sidebarToggleBtn: document.getElementById('sidebar-toggle-btn'),
+    connectionDot: document.getElementById('connection-dot'),
+    connectionStatusText: document.getElementById('connection-status-text'),
     metaServer: document.getElementById('meta-server'),
     metaSource: document.getElementById('meta-source'),
+
+    cmdkBackdrop: document.getElementById('cmdk-backdrop'),
+    cmdkInput: document.getElementById('cmdk-input'),
+    cmdkList: document.getElementById('cmdk-list'),
 
     alertBanner: document.getElementById('alert-banner'),
     alertBannerTitle: document.getElementById('alert-banner-title'),
@@ -356,6 +367,28 @@
     }
   }
 
+  function applyTheme(theme) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    state.theme = resolved;
+    document.documentElement.setAttribute('data-theme', resolved);
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    savePrefs();
+  }
+
+  function setConnectionState(mode, label) {
+    if (!el.connectionDot || !el.connectionStatusText) return;
+    el.connectionDot.classList.remove('is-syncing', 'is-error');
+    if (mode === 'syncing') {
+      el.connectionDot.classList.add('is-syncing');
+    } else if (mode === 'error') {
+      el.connectionDot.classList.add('is-error');
+    }
+    el.connectionStatusText.textContent = label || (mode === 'syncing' ? 'Syncing...' : mode === 'error' ? 'Disconnected' : 'Connected');
+  }
+
   function savePrefs() {
     try {
       const prefs = {
@@ -364,6 +397,7 @@
         activeKind: state.activeKind || 'deployments',
         autoRefreshSeconds: state.autoRefreshSeconds,
         pageSize: state.pageSize,
+        theme: state.theme || 'light',
       };
       window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {
@@ -373,6 +407,9 @@
 
   function restorePrefs() {
     const prefs = loadPrefs();
+    if (prefs.theme === 'dark' || prefs.theme === 'light') {
+      applyTheme(prefs.theme);
+    }
     if (typeof prefs.activeKind === 'string' && KIND_LABELS[prefs.activeKind]) {
       state.activeKind = prefs.activeKind;
       document.querySelectorAll('.nav-item[data-kind]').forEach((btn) => {
@@ -586,9 +623,28 @@
     return parts.join(' ').toLowerCase();
   }
 
+  function renderTableSkeleton() {
+    el.emptyState.classList.add('hidden');
+    el.tableContainer.classList.remove('hidden');
+    el.tablePagination.classList.add('hidden');
+    const colCount = Math.max(4, el.resourceThead.querySelectorAll('th').length || 6);
+    const widths = ['62%', '48%', '34%', '72%', '40%', '55%'];
+    let rows = '';
+    for (let r = 0; r < 6; r++) {
+      let cells = '';
+      for (let c = 0; c < colCount; c++) {
+        const w = widths[(r + c) % widths.length];
+        cells += `<td><span class="skeleton-bar" style="width:${w}"></span></td>`;
+      }
+      rows += `<tr class="skeleton-row">${cells}</tr>`;
+    }
+    el.resourceTbody.innerHTML = rows;
+  }
+
   // --- Resource Loading ---
   async function loadResources(silent = false) {
     if (!state.currentContext) {
+      setConnectionState('error', 'No Context');
       renderView();
       return;
     }
@@ -602,6 +658,9 @@
     if (!silent) {
       state.loading = true;
       state.page = 1;
+      el.refreshBtn.classList.add('is-loading');
+      setConnectionState('syncing', 'Syncing...');
+      renderTableSkeleton();
     }
     const targetKind = state.activeKind;
     try {
@@ -612,6 +671,7 @@
       if (controller.signal.aborted) return;
 
       setAlertBanner(false);
+      setConnectionState('ok', state.demoMode ? 'Demo Connected' : 'Connected');
       state.supported = data.supported !== false;
       const rawItems = data.items || [];
       for (let i = 0; i < rawItems.length; i++) {
@@ -627,17 +687,20 @@
     } catch (err) {
       if (err.name === 'AbortError') return;
       if (err.tokenExpired) {
+        setConnectionState('error', 'Session Expired');
         handleAPIError(err);
         state.items = [];
         renderView();
         return;
       }
+      setConnectionState('error', 'Connection Issue');
       if (!silent) {
         handleAPIError(err);
       }
     } finally {
       if (state.resourceAbort === controller) {
         state.loading = false;
+        el.refreshBtn.classList.remove('is-loading');
       }
     }
   }
@@ -3534,13 +3597,69 @@
     el.diffApplyBtn.addEventListener('click', applyPendingDiff);
     el.diffSecretPlaintextChk.addEventListener('change', renderDiffPreviewBody);
 
+    // Theme Toggle & Command Palette
+    if (el.themeToggleBtn) {
+      el.themeToggleBtn.addEventListener('click', toggleTheme);
+    }
+    if (el.cmdkTriggerBtn) {
+      el.cmdkTriggerBtn.addEventListener('click', openCmdk);
+    }
+    if (el.cmdkBackdrop) {
+      el.cmdkBackdrop.addEventListener('click', (e) => {
+        if (e.target === el.cmdkBackdrop) closeCmdk();
+      });
+    }
+    if (el.cmdkInput) {
+      el.cmdkInput.addEventListener('input', () => {
+        state.cmdkActiveIndex = 0;
+        renderCmdkList();
+      });
+      el.cmdkInput.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (state.cmdkItems.length > 0) {
+            state.cmdkActiveIndex = (state.cmdkActiveIndex + 1) % state.cmdkItems.length;
+            updateCmdkActiveRow();
+          }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (state.cmdkItems.length > 0) {
+            state.cmdkActiveIndex = (state.cmdkActiveIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+            updateCmdkActiveRow();
+          }
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          executeCmdkItem(state.cmdkActiveIndex);
+        }
+      });
+    }
+    if (el.cmdkList) {
+      el.cmdkList.addEventListener('click', (e) => {
+        const btn = e.target.closest('.cmdk-item');
+        if (!btn) return;
+        const idx = Number(btn.getAttribute('data-cmdk-idx'));
+        executeCmdkItem(idx);
+      });
+    }
+
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (el.cmdkBackdrop && !el.cmdkBackdrop.classList.contains('hidden')) {
+          closeCmdk();
+        } else {
+          openCmdk();
+        }
+        return;
+      }
+
       const tag = (document.activeElement && document.activeElement.tagName) || '';
       const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
       if (e.key === 'Escape') {
-        if (!el.diffBackdrop.classList.contains('hidden')) closeDiffPreviewModal();
+        if (el.cmdkBackdrop && !el.cmdkBackdrop.classList.contains('hidden')) closeCmdk();
+        else if (!el.diffBackdrop.classList.contains('hidden')) closeDiffPreviewModal();
         else if (!el.confirmBackdrop.classList.contains('hidden')) closeConfirmModal();
         else if (!el.scaleBackdrop.classList.contains('hidden')) closeScaleModal();
         else if (!el.tokenBackdrop.classList.contains('hidden')) closeTokenModal();
@@ -3559,6 +3678,175 @@
         refreshSidebarCounts();
       }
     });
+  }
+
+  // --- Quick Command Palette (⌘K) ---
+  function selectResourceKind(kind) {
+    if (!KIND_LABELS[kind]) return;
+    document.querySelectorAll('.nav-item[data-kind]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-kind') === kind);
+    });
+    state.activeKind = kind;
+    state.statusFilter = 'all';
+    savePrefs();
+    closeMobileSidebar();
+    loadResources();
+  }
+
+  function openCmdk() {
+    if (!el.cmdkBackdrop || !el.cmdkInput) return;
+    el.cmdkBackdrop.classList.remove('hidden');
+    el.cmdkInput.value = '';
+    state.cmdkActiveIndex = 0;
+    renderCmdkList();
+    requestAnimationFrame(() => el.cmdkInput.focus());
+  }
+
+  function closeCmdk() {
+    if (!el.cmdkBackdrop) return;
+    el.cmdkBackdrop.classList.add('hidden');
+  }
+
+  function buildCmdkCatalog(query) {
+    const q = (query || '').trim().toLowerCase();
+    const groups = [];
+
+    // 1. Matching items in current view (up to 8)
+    const itemMatches = [];
+    for (let i = 0; i < state.items.length && itemMatches.length < 8; i++) {
+      const it = state.items[i];
+      const name = it.name || '';
+      const ns = it.namespace || '';
+      if (q && !name.toLowerCase().includes(q) && !ns.toLowerCase().includes(q)) continue;
+      itemMatches.push({
+        title: name,
+        sub: `${KIND_SINGULAR[state.activeKind] || state.activeKind} · ${ns || 'cluster'}`,
+        run: () => {
+          if (state.activeKind === 'pods') openPodOverviewDrawer(ns, name);
+          else if (state.activeKind === 'secrets') openSecretDrawer(ns, name);
+          else if (state.activeKind === 'configmaps') openConfigMapDrawer(ns, name);
+          else openYAMLDrawer(state.activeKind, ns, name);
+        },
+      });
+    }
+    if (itemMatches.length > 0) {
+      groups.push({ label: `Current ${KIND_LABELS[state.activeKind] || 'Resources'}`, items: itemMatches });
+    }
+
+    // 2. Resource views
+    const viewItems = ALL_KINDS.filter((k) => {
+      if (!q) return true;
+      return KIND_LABELS[k].toLowerCase().includes(q) || k.includes(q);
+    }).map((k) => ({
+      title: KIND_LABELS[k],
+      sub: state.counts[k] !== undefined ? `${state.counts[k]} items` : 'View',
+      run: () => selectResourceKind(k),
+    }));
+    if (viewItems.length > 0) {
+      groups.push({ label: 'Switch Resource View', items: viewItems });
+    }
+
+    // 3. Projects / Namespaces (up to 6)
+    const nsChoices = [
+      { name: '_all', label: state.isOpenShift ? 'All Projects' : 'All Namespaces' },
+      ...state.namespaces.map((n) => ({ name: n.name, label: n.name })),
+    ].filter((n) => !q || n.label.toLowerCase().includes(q) || n.name.toLowerCase().includes(q)).slice(0, 6);
+    if (nsChoices.length > 0) {
+      groups.push({
+        label: state.isOpenShift ? 'Switch Project' : 'Switch Namespace',
+        items: nsChoices.map((n) => ({
+          title: n.label,
+          sub: n.name === state.currentNamespace ? 'Active' : 'Switch',
+          run: async () => {
+            state.currentNamespace = n.name;
+            el.namespaceSelect.value = n.name;
+            savePrefs();
+            await loadResources();
+            refreshSidebarCounts();
+          },
+        })),
+      });
+    }
+
+    // 4. Quick actions
+    const actions = [
+      {
+        title: state.theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
+        sub: 'Theme',
+        run: () => toggleTheme(),
+      },
+      {
+        title: 'Connect with OpenShift Token (+ OC Token)',
+        sub: 'Auth',
+        run: () => openTokenModal(),
+      },
+      {
+        title: 'Refresh Current View',
+        sub: 'R',
+        run: () => {
+          loadResources();
+          refreshSidebarCounts();
+        },
+      },
+      {
+        title: 'Reload Kubeconfig (Read-Only)',
+        sub: 'Config',
+        run: () => handleReloadConfig(),
+      },
+    ].filter((a) => !q || a.title.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
+    if (actions.length > 0) {
+      groups.push({ label: 'Actions', items: actions });
+    }
+
+    return groups;
+  }
+
+  function renderCmdkList() {
+    if (!el.cmdkList) return;
+    const groups = buildCmdkCatalog(el.cmdkInput ? el.cmdkInput.value : '');
+    const flat = [];
+    let html = '';
+
+    groups.forEach((g) => {
+      html += `<div class="cmdk-group-label">${escapeHTML(g.label)}</div>`;
+      g.items.forEach((item) => {
+        const idx = flat.length;
+        flat.push(item);
+        html += `<button type="button" class="cmdk-item${idx === state.cmdkActiveIndex ? ' active' : ''}" data-cmdk-idx="${idx}" role="option">
+          <span class="cmdk-item-main"><span class="cmdk-item-title">${escapeHTML(item.title)}</span></span>
+          <span class="cmdk-item-sub">${escapeHTML(item.sub)}</span>
+        </button>`;
+      });
+    });
+
+    state.cmdkItems = flat;
+    if (flat.length === 0) {
+      el.cmdkList.innerHTML = '<div class="cmdk-empty">No matching commands or resources.</div>';
+      return;
+    }
+    if (state.cmdkActiveIndex >= flat.length) {
+      state.cmdkActiveIndex = 0;
+    }
+    el.cmdkList.innerHTML = html;
+  }
+
+  function updateCmdkActiveRow() {
+    if (!el.cmdkList) return;
+    const rows = el.cmdkList.querySelectorAll('.cmdk-item');
+    rows.forEach((row, idx) => {
+      const isActive = idx === state.cmdkActiveIndex;
+      row.classList.toggle('active', isActive);
+      if (isActive) {
+        row.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  function executeCmdkItem(idx) {
+    const item = state.cmdkItems[idx];
+    if (!item) return;
+    closeCmdk();
+    item.run();
   }
 
   function closeMobileSidebar() {
