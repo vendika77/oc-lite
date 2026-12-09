@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -531,4 +533,96 @@ func TestAPIUpdateYAMLConfigMapAndSecret(t *testing.T) {
 		t.Fatalf("expected 400 for mismatched metadata.name, got %d", rBad.StatusCode)
 	}
 }
+
+func TestAPILargePodListChunkedPagination(t *testing.T) {
+	const totalPods = 1250
+	pagesRequested := 0
+
+	largeK8s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/pods" {
+			http.NotFound(w, r)
+			return
+		}
+		pagesRequested++
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = totalPods
+		}
+		offset, _ := strconv.Atoi(r.URL.Query().Get("continue"))
+		end := offset + limit
+		if end > totalPods {
+			end = totalPods
+		}
+		nextContinue := ""
+		if end < totalPods {
+			nextContinue = strconv.Itoa(end)
+		}
+
+		items := make([]map[string]any, 0, end-offset)
+		for i := offset; i < end; i++ {
+			items = append(items, map[string]any{
+				"metadata": map[string]any{
+					"name":              fmt.Sprintf("worker-pod-%04d", i),
+					"namespace":         fmt.Sprintf("ns-%d", i%5),
+					"creationTimestamp": "2026-12-08T00:00:00Z",
+				},
+				"spec": map[string]any{
+					"nodeName":   "worker-01",
+					"containers": []any{map[string]any{"name": "app", "image": "app:v1"}},
+				},
+				"status": map[string]any{
+					"phase": "Running",
+					"containerStatuses": []any{
+						map[string]any{
+							"name":  "app",
+							"ready": true,
+							"state": map[string]any{"running": map[string]any{}},
+						},
+					},
+				},
+			})
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "PodList",
+			"metadata":   map[string]any{"continue": nextContinue},
+			"items":      items,
+		})
+	}))
+	defer largeK8s.Close()
+
+	mgr := kube.NewManager("/tmp/oc-lite-nonexistent-kubeconfig-test")
+	mgr.RegisterDemoContext(kube.ContextSummary{
+		ID:     "large-ocp",
+		Name:   "large-ocp",
+		Server: largeK8s.URL,
+	}, &rest.Config{Host: largeK8s.URL})
+
+	srv := NewServer(mgr, nil, false)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/resources/pods?context=large-ocp&namespace=_all")
+	if err != nil {
+		t.Fatalf("GET large pods: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	var listRes kube.ResourceListResponse
+	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(listRes.Items) != totalPods {
+		t.Fatalf("got %d pods, want %d", len(listRes.Items), totalPods)
+	}
+	if pagesRequested != 3 {
+		t.Fatalf("expected 3 chunked pages (500+500+250), got %d", pagesRequested)
+	}
+}
+
 

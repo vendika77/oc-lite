@@ -417,90 +417,112 @@ func parseNamespaceList(raw []byte, isOpenShift bool) []NamespaceItem {
 }
 
 // ListResources returns normalized resource items for an allowlisted kind.
+// It uses Kubernetes chunked pagination (limit=500&continue=...) so large Pod/resource
+// lists (1,000–10,000+ items) never exceed response size limits or time out.
 func (c *Client) ListResources(ctx context.Context, kind, namespace string) (*ResourceListResponse, error) {
 	spec, ok := GetResourceSpec(kind)
 	if !ok {
 		return nil, &APIError{StatusCode: http.StatusBadRequest, Reason: "BadRequest", Message: fmt.Sprintf("unsupported resource kind %q", kind)}
 	}
 
-	path := spec.GroupPath + "/" + spec.Resource
+	basePath := spec.GroupPath + "/" + spec.Resource
 	nsLabel := "_all"
 	if namespace != "" && namespace != "_all" {
 		nsLabel = namespace
-		path = spec.GroupPath + "/namespaces/" + url.PathEscape(namespace) + "/" + spec.Resource
+		basePath = spec.GroupPath + "/namespaces/" + url.PathEscape(namespace) + "/" + spec.Resource
 	}
 
-	raw, err := c.doJSON(ctx, http.MethodGet, path, "", nil)
-	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.NotFound && spec.OpenShift {
-			return &ResourceListResponse{
-				Kind:      spec.Kind,
-				Namespace: nsLabel,
-				Supported: false,
-				Items:     []any{},
-			}, nil
+	const (
+		chunkLimit = 500
+		maxPages   = 40 // up to 20,000 items
+	)
+
+	listCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	items := make([]any, 0, 128)
+	var eventsBuf []EventItem
+	continueToken := ""
+
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(chunkLimit))
+		if continueToken != "" {
+			q.Set("continue", continueToken)
 		}
-		return nil, err
-	}
+		reqPath := basePath + "?" + q.Encode()
 
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("decode %s list: %w", spec.Kind, err)
-	}
-	rawItems, _ := doc["items"].([]any)
-	items := make([]any, 0, len(rawItems))
+		chunkCtx, chunkCancel := context.WithTimeout(listCtx, 30*time.Second)
+		raw, err := c.doJSON(chunkCtx, http.MethodGet, reqPath, "", nil)
+		chunkCancel()
 
-	switch spec.Kind {
-	case "deployments", "deploymentconfigs", "statefulsets", "daemonsets":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				if apiErr.NotFound && spec.OpenShift {
+					return &ResourceListResponse{
+						Kind:      spec.Kind,
+						Namespace: nsLabel,
+						Supported: false,
+						Items:     []any{},
+					}, nil
+				}
+				// If a continue token expired (410 Gone) on a busy cluster, return what we collected so far cleanly.
+				if apiErr.StatusCode == http.StatusGone && page > 0 {
+					break
+				}
+			}
+			return nil, err
+		}
+
+		var doc struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("decode %s list (page %d): %w", spec.Kind, page+1, err)
+		}
+
+		for _, rawItem := range doc.Items {
+			var m map[string]any
+			if err := json.Unmarshal(rawItem, &m); err != nil {
+				continue
+			}
+			switch spec.Kind {
+			case "deployments", "deploymentconfigs", "statefulsets", "daemonsets":
 				items = append(items, normalizeWorkload(spec.Kind, m))
-			}
-		}
-	case "pods":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+			case "pods":
 				items = append(items, normalizePod(m))
-			}
-		}
-	case "secrets":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+			case "secrets":
 				items = append(items, normalizeSecretSummary(m))
-			}
-		}
-	case "configmaps":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+			case "configmaps":
 				items = append(items, normalizeConfigMapSummary(m))
-			}
-		}
-	case "routes":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+			case "routes":
 				items = append(items, normalizeRoute(m))
-			}
-		}
-	case "services":
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
+			case "services":
 				items = append(items, normalizeService(m))
+			case "events":
+				eventsBuf = append(eventsBuf, normalizeEvent(m))
 			}
 		}
-	case "events":
-		evts := make([]EventItem, 0, len(rawItems))
-		for _, it := range rawItems {
-			if m, ok := it.(map[string]any); ok {
-				evts = append(evts, normalizeEvent(m))
-			}
+
+		nextToken := strings.TrimSpace(doc.Metadata.Continue)
+		if nextToken == "" || nextToken == continueToken {
+			break
 		}
-		sort.Slice(evts, func(i, j int) bool {
-			ti := eventSortTime(evts[i])
-			tj := eventSortTime(evts[j])
+		continueToken = nextToken
+	}
+
+	if spec.Kind == "events" {
+		sort.Slice(eventsBuf, func(i, j int) bool {
+			ti := eventSortTime(eventsBuf[i])
+			tj := eventSortTime(eventsBuf[j])
 			return ti.After(tj)
 		})
-		for _, ev := range evts {
+		items = make([]any, 0, len(eventsBuf))
+		for _, ev := range eventsBuf {
 			items = append(items, ev)
 		}
 	}
@@ -851,7 +873,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, b
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		reqCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
 
@@ -875,7 +897,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, contentType string, b
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024*1024))
 	if err != nil {
 		return nil, err
 	}

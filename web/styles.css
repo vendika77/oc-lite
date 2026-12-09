@@ -686,6 +686,24 @@ a:focus-visible {
   overflow: auto;
 }
 
+.table-pagination {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border-default);
+  font-size: 12px;
+}
+
+.pagination-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .resource-table {
   width: 100%;
   border-collapse: collapse;

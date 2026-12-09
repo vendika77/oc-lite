@@ -124,39 +124,62 @@ func (c *Client) ListWorkloadPods(ctx context.Context, kind, namespace, name str
 	}
 
 	selectorMap := extractWorkloadSelector(spec.Kind, doc)
-	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(namespace))
+	basePodPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(namespace))
+	labelSelector := ""
 	if len(selectorMap) > 0 {
 		pairs := make([]string, 0, len(selectorMap))
 		for k, v := range selectorMap {
 			pairs = append(pairs, fmt.Sprintf("%s=%s", k, v))
 		}
 		sort.Strings(pairs)
-		podPath += "?labelSelector=" + url.QueryEscape(strings.Join(pairs, ","))
+		labelSelector = strings.Join(pairs, ",")
 	}
 
-	rawPods, err := c.doJSON(ctx, http.MethodGet, podPath, "", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var podList map[string]any
-	if err := json.Unmarshal(rawPods, &podList); err != nil {
-		return nil, fmt.Errorf("parse pod list JSON: %w", err)
-	}
-
-	rawItems, _ := podList["items"].([]any)
-	pods := make([]PodItem, 0, len(rawItems))
-	for _, it := range rawItems {
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
+	pods := make([]PodItem, 0, 32)
+	continueToken := ""
+	for page := 0; page < 20; page++ {
+		q := url.Values{}
+		q.Set("limit", "500")
+		if labelSelector != "" {
+			q.Set("labelSelector", labelSelector)
 		}
-		p := normalizePod(m)
-		// If no selector was found on the workload, fallback to prefix matching by workload name.
-		if len(selectorMap) == 0 && !strings.HasPrefix(p.Name, name+"-") && p.Name != name {
-			continue
+		if continueToken != "" {
+			q.Set("continue", continueToken)
 		}
-		pods = append(pods, p)
+
+		rawPods, err := c.doJSON(ctx, http.MethodGet, basePodPath+"?"+q.Encode(), "", nil)
+		if err != nil {
+			return nil, err
+		}
+
+		var podList struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(rawPods, &podList); err != nil {
+			return nil, fmt.Errorf("parse pod list JSON: %w", err)
+		}
+
+		for _, rawItem := range podList.Items {
+			var m map[string]any
+			if err := json.Unmarshal(rawItem, &m); err != nil {
+				continue
+			}
+			p := normalizePod(m)
+			// If no selector was found on the workload, fallback to prefix matching by workload name.
+			if len(selectorMap) == 0 && !strings.HasPrefix(p.Name, name+"-") && p.Name != name {
+				continue
+			}
+			pods = append(pods, p)
+		}
+
+		nextToken := strings.TrimSpace(podList.Metadata.Continue)
+		if nextToken == "" || nextToken == continueToken {
+			break
+		}
+		continueToken = nextToken
 	}
 
 	sort.Slice(pods, func(i, j int) bool { return pods[i].Name < pods[j].Name })

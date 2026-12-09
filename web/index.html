@@ -198,6 +198,23 @@
             <p id="empty-desc">Try switching projects or adjusting your filter.</p>
             <div id="empty-actions" class="empty-actions"></div>
           </div>
+
+          <div id="table-pagination" class="table-pagination hidden">
+            <span id="pagination-info" class="muted-text mono">Showing 1–100 of 100</span>
+            <div class="pagination-controls">
+              <label class="compact-select" for="page-size-select">
+                <span class="selector-label">Rows</span>
+                <select id="page-size-select" aria-label="Rows per page">
+                  <option value="100" selected>100</option>
+                  <option value="250">250</option>
+                  <option value="500">500</option>
+                </select>
+              </label>
+              <button id="page-prev-btn" class="btn btn-secondary btn-xs" type="button">Prev</button>
+              <span id="page-indicator" class="mono muted-text">1 / 1</span>
+              <button id="page-next-btn" class="btn btn-secondary btn-xs" type="button">Next</button>
+            </div>
+          </div>
         </section>
       </main>
     </div>

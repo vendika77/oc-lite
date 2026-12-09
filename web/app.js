@@ -50,9 +50,14 @@
 
     filterText: '',
     statusFilter: 'all',
+    page: 1,
+    pageSize: 100,
     loading: false,
     autoRefreshSeconds: 15,
     refreshTimer: null,
+    resourceAbort: null,
+    countsAbort: null,
+    filterTimer: null,
 
     tokenExpiredMessage: '',
 
@@ -146,6 +151,12 @@
     emptyTitle: document.getElementById('empty-title'),
     emptyDesc: document.getElementById('empty-desc'),
     emptyActions: document.getElementById('empty-actions'),
+    tablePagination: document.getElementById('table-pagination'),
+    paginationInfo: document.getElementById('pagination-info'),
+    pageSizeSelect: document.getElementById('page-size-select'),
+    pagePrevBtn: document.getElementById('page-prev-btn'),
+    pageIndicator: document.getElementById('page-indicator'),
+    pageNextBtn: document.getElementById('page-next-btn'),
 
     drawerBackdrop: document.getElementById('drawer-backdrop'),
     inspectorDrawer: document.getElementById('inspector-drawer'),
@@ -471,6 +482,41 @@
     el.manualNsForm.classList.toggle('hidden', !state.limitedNamespaceAccess);
   }
 
+  function buildSearchIndex(kind, item) {
+    const parts = [item.name || '', item.namespace || ''];
+    switch (kind) {
+      case 'pods':
+        parts.push(item.status || '', item.phase || '', item.nodeName || '', item.podIP || '');
+        if (item.containers) {
+          for (let i = 0; i < item.containers.length; i++) {
+            parts.push(item.containers[i].name || '', item.containers[i].image || '');
+          }
+        }
+        break;
+      case 'deployments':
+      case 'deploymentconfigs':
+      case 'statefulsets':
+      case 'daemonsets':
+        if (item.images) parts.push(item.images.join(' '));
+        break;
+      case 'secrets':
+      case 'configmaps':
+        parts.push(item.type || '');
+        if (item.keys) parts.push(item.keys.join(' '));
+        break;
+      case 'routes':
+        parts.push(item.host || '', item.path || '', item.targetService || '', item.tlsTermination || '');
+        break;
+      case 'services':
+        parts.push(item.type || '', item.clusterIP || '', item.portsSummary || '');
+        break;
+      case 'events':
+        parts.push(item.type || '', item.reason || '', item.involvedKind || '', item.involvedName || '', item.message || '');
+        break;
+    }
+    return parts.join(' ').toLowerCase();
+  }
+
   // --- Resource Loading ---
   async function loadResources(silent = false) {
     if (!state.currentContext) {
@@ -478,56 +524,100 @@
       return;
     }
 
-    if (!silent) state.loading = true;
+    if (state.resourceAbort) {
+      state.resourceAbort.abort();
+    }
+    const controller = new AbortController();
+    state.resourceAbort = controller;
+
+    if (!silent) {
+      state.loading = true;
+      state.page = 1;
+    }
+    const targetKind = state.activeKind;
     try {
       const data = await apiFetch(
-        `/api/resources/${encodeURIComponent(state.activeKind)}?context=${ctxParam()}&namespace=${nsParam()}`
+        `/api/resources/${encodeURIComponent(targetKind)}?context=${ctxParam()}&namespace=${nsParam()}`,
+        { signal: controller.signal }
       );
+      if (controller.signal.aborted) return;
+
       setAlertBanner(false);
       state.supported = data.supported !== false;
-      state.items = data.items || [];
-      state.counts[state.activeKind] = state.items.length;
-      if (state.activeKind === 'events') {
-        state.warningCount = state.items.filter((e) => e.type === 'Warning').length;
+      const rawItems = data.items || [];
+      for (let i = 0; i < rawItems.length; i++) {
+        rawItems[i]._search = buildSearchIndex(targetKind, rawItems[i]);
+      }
+      state.items = rawItems;
+      state.counts[targetKind] = rawItems.length;
+      if (targetKind === 'events') {
+        state.warningCount = rawItems.filter((e) => e.type === 'Warning').length;
       }
       updateSidebarBadges();
       renderView();
     } catch (err) {
+      if (err.name === 'AbortError') return;
       handleAPIError(err);
       if (err.tokenExpired) {
         state.items = [];
         renderView();
       }
     } finally {
-      state.loading = false;
+      if (state.resourceAbort === controller) {
+        state.loading = false;
+      }
     }
   }
 
   async function refreshSidebarCounts() {
     if (!state.currentContext) return;
-    const tasks = ALL_KINDS.map(async (kind) => {
-      try {
-        const data = await apiFetch(
-          `/api/resources/${encodeURIComponent(kind)}?context=${ctxParam()}&namespace=${nsParam()}`
-        );
-        const items = data.items || [];
-        state.counts[kind] = items.length;
-        if (kind === 'events') {
-          state.warningCount = items.filter((e) => e.type === 'Warning').length;
+    if (state.countsAbort) {
+      state.countsAbort.abort();
+    }
+
+    // Avoid firing 9 cluster-wide full-list calls when viewing "All Projects" on large clusters.
+    if (state.currentNamespace === '_all') {
+      ALL_KINDS.forEach((k) => {
+        if (k !== state.activeKind) delete state.counts[k];
+      });
+      updateSidebarBadges();
+      return;
+    }
+
+    const controller = new AbortController();
+    state.countsAbort = controller;
+
+    const queue = ALL_KINDS.filter((k) => k !== state.activeKind);
+    const worker = async () => {
+      while (queue.length > 0 && !controller.signal.aborted) {
+        const kind = queue.shift();
+        try {
+          const data = await apiFetch(
+            `/api/resources/${encodeURIComponent(kind)}?context=${ctxParam()}&namespace=${nsParam()}`,
+            { signal: controller.signal }
+          );
+          if (controller.signal.aborted) return;
+          const items = data.items || [];
+          state.counts[kind] = items.length;
+          if (kind === 'events') {
+            state.warningCount = items.filter((e) => e.type === 'Warning').length;
+          }
+          updateSidebarBadges();
+        } catch {
+          // Ignore background badge errors or aborts
         }
-      } catch {
-        // Ignore background badge errors
       }
-    });
-    await Promise.all(tasks);
-    updateSidebarBadges();
+    };
+
+    // Run at most 2 concurrent background count requests to avoid API throttling.
+    await Promise.all([worker(), worker()]);
   }
 
   function updateSidebarBadges() {
     document.querySelectorAll('[data-count-for]').forEach((badge) => {
       const kind = badge.getAttribute('data-count-for');
       const count = state.counts[kind];
-      badge.textContent = count !== undefined ? String(count) : '0';
+      badge.textContent = count !== undefined ? String(count) : '—';
       if (kind === 'events' && state.warningCount > 0) {
         badge.classList.add('warn-count');
         badge.title = `${state.warningCount} warning event(s)`;
@@ -553,8 +643,7 @@
       }
 
       if (!q) return true;
-      const haystack = JSON.stringify(item).toLowerCase();
-      return haystack.includes(q);
+      return (item._search || '').includes(q);
     });
   }
 
@@ -565,6 +654,7 @@
 
     if (state.contexts.length === 0) {
       el.tableContainer.classList.add('hidden');
+      el.tablePagination.classList.add('hidden');
       el.emptyState.classList.remove('hidden');
       el.emptyTitle.textContent = 'No Kubernetes or OpenShift cluster connected';
       el.emptyDesc.textContent =
@@ -580,6 +670,7 @@
 
     if (!state.supported) {
       el.tableContainer.classList.add('hidden');
+      el.tablePagination.classList.add('hidden');
       el.emptyState.classList.remove('hidden');
       el.emptyTitle.textContent = `${KIND_LABELS[state.activeKind]} not available on this cluster`;
       el.emptyDesc.textContent = 'This resource group is specific to OpenShift clusters and is not registered on this API server.';
@@ -590,6 +681,7 @@
     const filtered = getFilteredItems();
     if (filtered.length === 0) {
       el.tableContainer.classList.add('hidden');
+      el.tablePagination.classList.add('hidden');
       el.emptyState.classList.remove('hidden');
       el.emptyTitle.textContent = state.items.length === 0
         ? `No ${KIND_LABELS[state.activeKind]} in this scope`
@@ -605,6 +697,7 @@
         clearBtn.addEventListener('click', () => {
           state.filterText = '';
           state.statusFilter = 'all';
+          state.page = 1;
           el.resourceFilter.value = '';
           renderView();
         });
@@ -614,7 +707,27 @@
 
     el.emptyState.classList.add('hidden');
     el.tableContainer.classList.remove('hidden');
-    renderTable(filtered);
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+    if (state.page > totalPages) state.page = totalPages;
+    if (state.page < 1) state.page = 1;
+
+    const startIdx = (state.page - 1) * state.pageSize;
+    const endIdx = Math.min(total, startIdx + state.pageSize);
+    const pageItems = total > state.pageSize ? filtered.slice(startIdx, endIdx) : filtered;
+
+    renderTable(pageItems);
+
+    if (total > state.pageSize) {
+      el.tablePagination.classList.remove('hidden');
+      el.paginationInfo.textContent = `Showing ${startIdx + 1}–${endIdx} of ${total.toLocaleString()}`;
+      el.pageIndicator.textContent = `${state.page} / ${totalPages}`;
+      el.pagePrevBtn.disabled = state.page <= 1;
+      el.pageNextBtn.disabled = state.page >= totalPages;
+    } else {
+      el.tablePagination.classList.add('hidden');
+    }
   }
 
   function renderFilterPills() {
@@ -944,24 +1057,6 @@
         break;
       }
     }
-
-    el.resourceTbody.querySelectorAll('[data-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const action = btn.getAttribute('data-action');
-        const kind = btn.getAttribute('data-kind');
-        const ns = btn.getAttribute('data-ns');
-        const name = btn.getAttribute('data-name');
-        if (action === 'yaml') openYAMLDrawer(kind, ns, name);
-        else if (action === 'logs') openLogsDrawer(ns, name);
-        else if (action === 'pod-overview') openPodOverviewDrawer(ns, name);
-        else if (action === 'workload-logs') openWorkloadLogsDrawer(kind, ns, name);
-        else if (action === 'secret') openSecretDrawer(ns, name);
-        else if (action === 'configmap') openConfigMapDrawer(ns, name);
-        else if (action === 'restart') openRestartModal(kind, ns, name);
-        else if (action === 'scale') openScaleModal(kind, ns, name, Number(btn.getAttribute('data-replicas') || 1));
-        else if (action === 'delete-pod') openDeletePodModal(ns, name);
-      });
-    });
   }
 
   // --- Drawer Logic ---
@@ -3215,9 +3310,49 @@
       refreshSidebarCounts();
     });
 
+    el.resourceTbody.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-action');
+      const kind = btn.getAttribute('data-kind');
+      const ns = btn.getAttribute('data-ns');
+      const name = btn.getAttribute('data-name');
+      if (action === 'yaml') openYAMLDrawer(kind, ns, name);
+      else if (action === 'logs') openLogsDrawer(ns, name);
+      else if (action === 'pod-overview') openPodOverviewDrawer(ns, name);
+      else if (action === 'workload-logs') openWorkloadLogsDrawer(kind, ns, name);
+      else if (action === 'secret') openSecretDrawer(ns, name);
+      else if (action === 'configmap') openConfigMapDrawer(ns, name);
+      else if (action === 'restart') openRestartModal(kind, ns, name);
+      else if (action === 'scale') openScaleModal(kind, ns, name, Number(btn.getAttribute('data-replicas') || 1));
+      else if (action === 'delete-pod') openDeletePodModal(ns, name);
+    });
+
     el.resourceFilter.addEventListener('input', (e) => {
       state.filterText = e.target.value;
+      state.page = 1;
+      clearTimeout(state.filterTimer);
+      state.filterTimer = setTimeout(() => {
+        renderView();
+      }, 120);
+    });
+
+    el.pageSizeSelect.addEventListener('change', (e) => {
+      state.pageSize = Number(e.target.value) || 100;
+      state.page = 1;
       renderView();
+    });
+    el.pagePrevBtn.addEventListener('click', () => {
+      if (state.page > 1) {
+        state.page--;
+        renderView();
+        el.tableContainer.scrollTop = 0;
+      }
+    });
+    el.pageNextBtn.addEventListener('click', () => {
+      state.page++;
+      renderView();
+      el.tableContainer.scrollTop = 0;
     });
 
     el.autoRefreshSelect.addEventListener('change', (e) => {
