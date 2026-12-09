@@ -63,7 +63,9 @@ func main() {
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		WriteTimeout:      0,
 	}
 
 	snap := mgr.Snapshot()

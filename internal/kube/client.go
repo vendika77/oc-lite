@@ -433,11 +433,11 @@ func (c *Client) ListResources(ctx context.Context, kind, namespace string) (*Re
 	}
 
 	const (
-		chunkLimit = 500
-		maxPages   = 40 // up to 20,000 items
+		chunkLimit = 250
+		maxPages   = 80 // up to 20,000 items
 	)
 
-	listCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
 	items := make([]any, 0, 128)
@@ -452,7 +452,7 @@ func (c *Client) ListResources(ctx context.Context, kind, namespace string) (*Re
 		}
 		reqPath := basePath + "?" + q.Encode()
 
-		chunkCtx, chunkCancel := context.WithTimeout(listCtx, 30*time.Second)
+		chunkCtx, chunkCancel := context.WithTimeout(listCtx, 60*time.Second)
 		raw, err := c.doJSON(chunkCtx, http.MethodGet, reqPath, "", nil)
 		chunkCancel()
 
@@ -870,42 +870,81 @@ func (c *Client) StreamPodLogs(ctx context.Context, namespace, pod string, opts 
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, contentType string, body []byte) ([]byte, error) {
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
+	maxAttempts := 1
+	if method == http.MethodGet {
+		maxAttempts = 2
 	}
 
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+
+		reqCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			reqCtx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		}
+
+		var bodyReader io.Reader
+		if body != nil {
+			bodyReader = bytes.NewReader(body)
+		}
+
+		req, err := http.NewRequestWithContext(reqCtx, method, c.host+path, bodyReader)
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 128*1024*1024))
+		resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		if readErr != nil {
+			lastErr = readErr
+			if ctx.Err() != nil {
+				return nil, readErr
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 400 {
+			apiErr := parseAPIError(resp.StatusCode, respBody)
+			if method == http.MethodGet && attempt+1 < maxAttempts && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
+				lastErr = apiErr
+				continue
+			}
+			return nil, apiErr
+		}
+		return respBody, nil
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, method, c.host+path, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode >= 400 {
-		return nil, parseAPIError(resp.StatusCode, respBody)
-	}
-	return respBody, nil
+	return nil, lastErr
 }
 
 func parseAPIError(statusCode int, body []byte) *APIError {

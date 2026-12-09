@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -36,10 +38,11 @@ type tokenSession struct {
 
 // Manager loads local kubeconfig contexts (read-only) and manages in-memory OC token sessions.
 type Manager struct {
-	mu             sync.RWMutex
-	kubeconfigPath string
-	kubeconfigErr  string
-	loadedPaths    []string
+	mu              sync.RWMutex
+	kubeconfigPath  string
+	kubeconfigErr   string
+	loadedPaths     []string
+	activeContextID string
 
 	rawConfig      clientcmdapi.Config
 	kubeContexts   []ContextSummary
@@ -211,6 +214,7 @@ func (m *Manager) AddTokenSession(ctx context.Context, name string, parsed OCLog
 		config:  restCfg,
 	}
 	m.clientCache[id] = client
+	m.activeContextID = id
 	return summary, nil
 }
 
@@ -224,6 +228,9 @@ func (m *Manager) RemoveTokenSession(id string) bool {
 	}
 	delete(m.tokenSessions, id)
 	delete(m.clientCache, id)
+	if m.activeContextID == id {
+		m.activeContextID = ""
+	}
 	return true
 }
 
@@ -273,10 +280,20 @@ func (m *Manager) Snapshot() ContextsSnapshot {
 	out = append(out, m.kubeContexts...)
 
 	current := ""
-	for _, c := range out {
-		if c.IsCurrent {
-			current = c.ID
-			break
+	if m.activeContextID != "" {
+		for _, c := range out {
+			if c.ID == m.activeContextID {
+				current = c.ID
+				break
+			}
+		}
+	}
+	if current == "" {
+		for _, c := range out {
+			if c.IsCurrent {
+				current = c.ID
+				break
+			}
 		}
 	}
 	if current == "" && len(out) > 0 {
@@ -405,10 +422,36 @@ func buildClientFromREST(restCfg *rest.Config, defaultNS string) (*Client, error
 	cfg := rest.CopyConfig(restCfg)
 	// Do not enforce a global httpClient.Timeout so streaming pod logs can remain open indefinitely.
 	cfg.Timeout = 0
+	if cfg.Dial == nil {
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		cfg.Dial = dialer.DialContext
+	}
 	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
 		return nil, err
 	}
+	tuneHTTPTransport(httpClient.Transport)
 	httpClient.Timeout = 0
 	return NewClient(cfg.Host, httpClient, defaultNS), nil
+}
+
+func tuneHTTPTransport(rt http.RoundTripper) {
+	for rt != nil {
+		if t, ok := rt.(*http.Transport); ok {
+			t.MaxIdleConns = 64
+			t.MaxIdleConnsPerHost = 32
+			t.IdleConnTimeout = 90 * time.Second
+			t.TLSHandshakeTimeout = 30 * time.Second
+			t.ExpectContinueTimeout = 2 * time.Second
+			return
+		}
+		if unwrapper, ok := rt.(interface{ WrappedRoundTripper() http.RoundTripper }); ok {
+			rt = unwrapper.WrappedRoundTripper()
+			continue
+		}
+		return
+	}
 }

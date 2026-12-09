@@ -620,8 +620,8 @@ func TestAPILargePodListChunkedPagination(t *testing.T) {
 	if len(listRes.Items) != totalPods {
 		t.Fatalf("got %d pods, want %d", len(listRes.Items), totalPods)
 	}
-	if pagesRequested != 3 {
-		t.Fatalf("expected 3 chunked pages (500+500+250), got %d", pagesRequested)
+	if pagesRequested != 5 {
+		t.Fatalf("expected 5 chunked pages (250x5), got %d", pagesRequested)
 	}
 }
 

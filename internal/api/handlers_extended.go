@@ -314,7 +314,7 @@ func (s *Server) handleStreamWorkloadLogs(w http.ResponseWriter, r *http.Request
 	batch := make([]aggEntry, 0, maxBatchSize)
 	flushTicker := time.NewTicker(40 * time.Millisecond)
 	defer flushTicker.Stop()
-	pingTicker := time.NewTicker(20 * time.Second)
+	pingTicker := time.NewTicker(15 * time.Second)
 	defer pingTicker.Stop()
 
 	flushBatch := func() {

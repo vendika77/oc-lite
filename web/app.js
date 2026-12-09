@@ -28,6 +28,8 @@
   };
 
   const ALL_KINDS = Object.keys(KIND_LABELS);
+  const PREFS_KEY = 'oc_lite_prefs_v1';
+  let hasSavedNamespace = false;
 
   const state = {
     contexts: [],
@@ -342,6 +344,64 @@
     showToast(err.message || 'Cluster API error', 'error');
   }
 
+  // --- Non-Secret UI Session Persistence ---
+  function loadPrefs() {
+    try {
+      const raw = window.localStorage.getItem(PREFS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function savePrefs() {
+    try {
+      const prefs = {
+        currentContext: state.currentContext || '',
+        currentNamespace: state.currentNamespace || '_all',
+        activeKind: state.activeKind || 'deployments',
+        autoRefreshSeconds: state.autoRefreshSeconds,
+        pageSize: state.pageSize,
+      };
+      window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }
+
+  function restorePrefs() {
+    const prefs = loadPrefs();
+    if (typeof prefs.activeKind === 'string' && KIND_LABELS[prefs.activeKind]) {
+      state.activeKind = prefs.activeKind;
+      document.querySelectorAll('.nav-item[data-kind]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-kind') === state.activeKind);
+      });
+    }
+    if (typeof prefs.autoRefreshSeconds === 'number' && Number.isFinite(prefs.autoRefreshSeconds) && prefs.autoRefreshSeconds >= 0) {
+      const val = String(prefs.autoRefreshSeconds);
+      if (Array.from(el.autoRefreshSelect.options).some((opt) => opt.value === val)) {
+        state.autoRefreshSeconds = prefs.autoRefreshSeconds;
+        el.autoRefreshSelect.value = val;
+      }
+    }
+    if (typeof prefs.pageSize === 'number' && Number.isFinite(prefs.pageSize) && prefs.pageSize > 0) {
+      const val = String(prefs.pageSize);
+      if (Array.from(el.pageSizeSelect.options).some((opt) => opt.value === val)) {
+        state.pageSize = prefs.pageSize;
+        el.pageSizeSelect.value = val;
+      }
+    }
+    if (typeof prefs.currentContext === 'string' && prefs.currentContext) {
+      state.currentContext = prefs.currentContext;
+    }
+    if (typeof prefs.currentNamespace === 'string' && prefs.currentNamespace) {
+      state.currentNamespace = prefs.currentNamespace;
+      hasSavedNamespace = true;
+    }
+  }
+
   // --- Initialization & Context Loading ---
   async function loadContexts(preferredContext = '') {
     try {
@@ -352,14 +412,19 @@
       state.localOc = data.localOc || null;
       state.demoMode = Boolean(data.demoMode);
 
+      const prevCtx = state.currentContext;
       if (preferredContext && state.contexts.some((c) => c.id === preferredContext)) {
         state.currentContext = preferredContext;
       } else if (state.currentContext && state.contexts.some((c) => c.id === state.currentContext)) {
-        // Keep active context
+        // Keep active / restored context
       } else {
         state.currentContext = data.currentContext || (state.contexts[0] ? state.contexts[0].id : '');
+        if (state.currentContext !== prevCtx) {
+          hasSavedNamespace = false;
+        }
       }
 
+      savePrefs();
       renderTopBar();
       renderLocalOCBox();
 
@@ -435,8 +500,10 @@
 
       const defaultNS = activeCtx && activeCtx.defaultNamespace ? activeCtx.defaultNamespace : '';
       const validNames = new Set(state.namespaces.map((n) => n.name));
-      if (state.currentNamespace !== '_all' && validNames.has(state.currentNamespace)) {
-        // Keep current selection
+      if (state.currentNamespace === '_all' && hasSavedNamespace) {
+        // Keep restored "All Projects" selection
+      } else if (state.currentNamespace !== '_all' && (validNames.has(state.currentNamespace) || state.limitedNamespaceAccess)) {
+        // Keep current / restored selection
       } else if (defaultNS && (validNames.has(defaultNS) || state.limitedNamespaceAccess)) {
         state.currentNamespace = defaultNS;
       } else if (state.namespaces.length > 0) {
@@ -444,7 +511,9 @@
       } else {
         state.currentNamespace = '_all';
       }
+      hasSavedNamespace = false;
 
+      savePrefs();
       renderTopBar();
       renderNamespaces();
     } catch (err) {
@@ -557,10 +626,14 @@
       renderView();
     } catch (err) {
       if (err.name === 'AbortError') return;
-      handleAPIError(err);
       if (err.tokenExpired) {
+        handleAPIError(err);
         state.items = [];
         renderView();
+        return;
+      }
+      if (!silent) {
+        handleAPIError(err);
       }
     } finally {
       if (state.resourceAbort === controller) {
@@ -1567,6 +1640,13 @@
     const es = new EventSource(url);
     state.drawer.logEventSource = es;
 
+    es.addEventListener('open', () => {
+      if (state.drawer.logStatus !== 'streaming') {
+        state.drawer.logStatus = 'streaming';
+        updateLogStatusBadge();
+      }
+    });
+
     es.addEventListener('meta', (ev) => {
       try {
         const parsed = JSON.parse(ev.data);
@@ -1644,7 +1724,12 @@
         updateLogStatusBadge();
         closeLogStream();
         renderWorkloadLogLines();
-      } else if (es.readyState === EventSource.CLOSED && state.drawer.logStatus === 'streaming') {
+      } else if (es.readyState === EventSource.CONNECTING) {
+        if (state.drawer.logStatus === 'streaming') {
+          state.drawer.logStatus = 'reconnecting';
+          updateLogStatusBadge();
+        }
+      } else if (es.readyState === EventSource.CLOSED && (state.drawer.logStatus === 'streaming' || state.drawer.logStatus === 'reconnecting')) {
         state.drawer.logStatus = 'done';
         updateLogStatusBadge();
       }
@@ -2096,6 +2181,13 @@
     const es = new EventSource(url);
     state.drawer.logEventSource = es;
 
+    es.addEventListener('open', () => {
+      if (state.drawer.logStatus !== 'streaming') {
+        state.drawer.logStatus = 'streaming';
+        updateLogStatusBadge();
+      }
+    });
+
     es.addEventListener('log', (ev) => {
       let incoming = [];
       try {
@@ -2153,8 +2245,13 @@
         updateLogStatusBadge();
         closeLogStream();
         renderLogLines();
-      } else if (es.readyState === EventSource.CLOSED) {
+      } else if (es.readyState === EventSource.CONNECTING) {
         if (state.drawer.logStatus === 'streaming') {
+          state.drawer.logStatus = 'reconnecting';
+          updateLogStatusBadge();
+        }
+      } else if (es.readyState === EventSource.CLOSED) {
+        if (state.drawer.logStatus === 'streaming' || state.drawer.logStatus === 'reconnecting') {
           state.drawer.logStatus = 'done';
           updateLogStatusBadge();
         }
@@ -2177,6 +2274,10 @@
       case 'streaming':
         badge.className = 'badge badge-ok';
         badge.textContent = state.drawer.logFollow ? 'Live Streaming' : 'Loading Tail';
+        break;
+      case 'reconnecting':
+        badge.className = 'badge badge-warn';
+        badge.textContent = 'Reconnecting...';
         break;
       case 'done':
         badge.className = 'badge badge-neutral';
@@ -3195,6 +3296,8 @@
       el.ocManualToken.value = '';
       closeTokenModal();
       showToast(`Connected to ${data.context.name}`, 'ok');
+      state.currentNamespace = '_all';
+      hasSavedNamespace = false;
       await loadContexts(data.context.id);
     } catch (err) {
       el.tokenFormError.textContent = err.message;
@@ -3215,6 +3318,8 @@
       });
       closeTokenModal();
       showToast(`Imported local oc session (${data.context.name})`, 'ok');
+      state.currentNamespace = '_all';
+      hasSavedNamespace = false;
       await loadContexts(data.context.id);
     } catch (err) {
       el.tokenFormError.textContent = err.message;
@@ -3241,6 +3346,9 @@
       await apiFetch(`/api/contexts/session?id=${ctxParam()}`, { method: 'DELETE' });
       showToast('Disconnected ephemeral OC token session', 'info');
       state.currentContext = '';
+      state.currentNamespace = '_all';
+      hasSavedNamespace = false;
+      savePrefs();
       await loadContexts();
     } catch (err) {
       showToast(err.message, 'error');
@@ -3279,6 +3387,7 @@
         btn.classList.add('active');
         state.activeKind = btn.getAttribute('data-kind');
         state.statusFilter = 'all';
+        savePrefs();
         closeMobileSidebar();
         loadResources();
       });
@@ -3287,6 +3396,8 @@
     el.contextSelect.addEventListener('change', async (e) => {
       state.currentContext = e.target.value;
       state.currentNamespace = '_all';
+      hasSavedNamespace = false;
+      savePrefs();
       closeDrawer();
       renderTopBar();
       await loadNamespaces();
@@ -3296,6 +3407,7 @@
 
     el.namespaceSelect.addEventListener('change', async (e) => {
       state.currentNamespace = e.target.value;
+      savePrefs();
       await loadResources();
       refreshSidebarCounts();
     });
@@ -3305,6 +3417,7 @@
       const ns = el.manualNsInput.value.trim();
       if (!ns) return;
       state.currentNamespace = ns;
+      savePrefs();
       renderNamespaces();
       await loadResources();
       refreshSidebarCounts();
@@ -3340,6 +3453,7 @@
     el.pageSizeSelect.addEventListener('change', (e) => {
       state.pageSize = Number(e.target.value) || 100;
       state.page = 1;
+      savePrefs();
       renderView();
     });
     el.pagePrevBtn.addEventListener('click', () => {
@@ -3357,6 +3471,7 @@
 
     el.autoRefreshSelect.addEventListener('change', (e) => {
       state.autoRefreshSeconds = Number(e.target.value);
+      savePrefs();
       setupAutoRefresh();
     });
 
@@ -3452,6 +3567,7 @@
   }
 
   // --- Boot ---
+  restorePrefs();
   bindEvents();
   setupAutoRefresh();
   loadContexts();
