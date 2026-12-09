@@ -92,11 +92,16 @@
       logError: '',
       logs: [],
       pendingLogs: [],
+      logPendingAppend: [],
       logEventSource: null,
+      logRenderRAF: null,
+      logFilterTimer: null,
+      logSeq: 0,
       aggPods: [],
       aggSelectedPod: '',
       aggLogs: [],
       aggPendingLogs: [],
+      aggPendingAppend: [],
     },
 
     pendingConfirm: null,
@@ -1212,6 +1217,92 @@
     });
   }
 
+  // --- Shared High-Performance Log Rendering Helpers ---
+  const MAX_LOG_BUFFER = 3000;
+  const MAX_DOM_LOG_LINES = 2000;
+  const LOG_ERR_RE = /\b(ERROR|FATAL|PANIC|EXCEPTION)\b/i;
+  const LOG_WARN_RE = /\b(WARN|WARNING)\b/i;
+  const LOG_TS_RE = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(.*)$/;
+
+  function createLogLineNode(line, lineNum, podInfo = null) {
+    const row = document.createElement('div');
+    let cls = 'code-line';
+    if (LOG_ERR_RE.test(line)) cls += ' log-line-err';
+    else if (LOG_WARN_RE.test(line)) cls += ' log-line-warn';
+    row.className = cls;
+
+    const numSpan = document.createElement('span');
+    numSpan.className = 'line-num';
+    numSpan.textContent = String(lineNum);
+
+    const contentSpan = document.createElement('span');
+    contentSpan.className = 'line-content';
+
+    if (podInfo && podInfo.pod) {
+      const badge = document.createElement('span');
+      badge.className = `pod-tag ${podColorClass(podInfo.pod)}`;
+      const label = podInfo.container ? `${podInfo.pod}/${podInfo.container}` : podInfo.pod;
+      badge.textContent = label;
+      badge.title = label;
+      contentSpan.appendChild(badge);
+    }
+
+    const tsMatch = LOG_TS_RE.exec(line);
+    if (tsMatch) {
+      const tsSpan = document.createElement('span');
+      tsSpan.className = 'log-ts';
+      tsSpan.textContent = tsMatch[1];
+      contentSpan.appendChild(tsSpan);
+      contentSpan.appendChild(document.createTextNode(tsMatch[2]));
+    } else {
+      contentSpan.appendChild(document.createTextNode(line));
+    }
+
+    row.appendChild(numSpan);
+    row.appendChild(contentSpan);
+    return row;
+  }
+
+  function attachSmartAutoScroll(termEl, checkboxId) {
+    if (!termEl) return;
+    termEl.addEventListener(
+      'scroll',
+      () => {
+        const distFromBottom = termEl.scrollHeight - termEl.scrollTop - termEl.clientHeight;
+        const atBottom = distFromBottom <= 40;
+        if (!atBottom && state.drawer.logAutoScroll) {
+          state.drawer.logAutoScroll = false;
+          const chk = document.getElementById(checkboxId);
+          if (chk) chk.checked = false;
+        } else if (atBottom && !state.drawer.logAutoScroll && !state.drawer.logPaused) {
+          state.drawer.logAutoScroll = true;
+          const chk = document.getElementById(checkboxId);
+          if (chk) chk.checked = true;
+        }
+      },
+      { passive: true }
+    );
+  }
+
+  function scheduleLogFlush(isWorkload) {
+    if (state.drawer.logRenderRAF !== null) return;
+    state.drawer.logRenderRAF = requestAnimationFrame(() => {
+      state.drawer.logRenderRAF = null;
+      if (isWorkload) {
+        flushWorkloadLogAppend();
+      } else {
+        flushPodLogAppend();
+      }
+    });
+  }
+
+  function updateLogCountLabel(count) {
+    const label = document.getElementById('log-count-label');
+    if (label) {
+      label.textContent = `${count} lines`;
+    }
+  }
+
   // --- Workload Aggregated Logs ---
   function podColorClass(podName) {
     let hash = 0;
@@ -1233,6 +1324,8 @@
     state.drawer.logAutoScroll = true;
     state.drawer.aggLogs = [];
     state.drawer.aggPendingLogs = [];
+    state.drawer.aggPendingAppend = [];
+    state.drawer.logSeq = 0;
     state.drawer.logError = '';
 
     renderWorkloadLogsShell();
@@ -1261,6 +1354,7 @@
           <label class="checkbox-inline"><input id="agg-ts-chk" type="checkbox" ${state.drawer.logTimestamps ? 'checked' : ''} /> Timestamps</label>
         </div>
         <div class="drawer-toolbar-group">
+          <span id="log-count-label" class="muted-text mono">0 lines</span>
           <span id="log-status-badge" class="badge badge-neutral">Connecting...</span>
         </div>
       </div>
@@ -1277,6 +1371,8 @@
       </div>
       <div id="agg-log-terminal" class="terminal-pane"></div>
     `;
+
+    attachSmartAutoScroll(document.getElementById('agg-log-terminal'), 'agg-autoscroll-chk');
 
     document.getElementById('agg-pod-select').addEventListener('change', (e) => {
       state.drawer.aggSelectedPod = e.target.value;
@@ -1296,25 +1392,32 @@
     });
     document.getElementById('agg-filter-input').addEventListener('input', (e) => {
       state.drawer.logFilter = e.target.value;
-      renderWorkloadLogLines();
+      clearTimeout(state.drawer.logFilterTimer);
+      state.drawer.logFilterTimer = setTimeout(() => {
+        renderWorkloadLogLines();
+      }, 150);
     });
     document.getElementById('agg-autoscroll-chk').addEventListener('change', (e) => {
       state.drawer.logAutoScroll = e.target.checked;
+      if (e.target.checked) {
+        const term = document.getElementById('agg-log-terminal');
+        if (term) term.scrollTop = term.scrollHeight;
+      }
     });
     document.getElementById('agg-pause-btn').addEventListener('click', () => {
       state.drawer.logPaused = !state.drawer.logPaused;
       if (!state.drawer.logPaused && state.drawer.aggPendingLogs.length > 0) {
-        state.drawer.aggLogs.push(...state.drawer.aggPendingLogs);
-        if (state.drawer.aggLogs.length > 5000) state.drawer.aggLogs = state.drawer.aggLogs.slice(-5000);
+        enqueueWorkloadEntries(state.drawer.aggPendingLogs);
         state.drawer.aggPendingLogs = [];
       }
       document.getElementById('agg-pause-btn').textContent = state.drawer.logPaused ? 'Resume' : 'Pause';
       updateLogStatusBadge();
-      renderWorkloadLogLines();
     });
     document.getElementById('agg-clear-btn').addEventListener('click', () => {
       state.drawer.aggLogs = [];
       state.drawer.aggPendingLogs = [];
+      state.drawer.aggPendingAppend = [];
+      state.drawer.logSeq = 0;
       renderWorkloadLogLines();
     });
     document.getElementById('agg-dl-btn').addEventListener('click', () => {
@@ -1327,10 +1430,27 @@
     renderWorkloadLogLines();
   }
 
+  function enqueueWorkloadEntries(entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      state.drawer.logSeq++;
+      const item = { ...entry, seq: state.drawer.logSeq };
+      state.drawer.aggLogs.push(item);
+      state.drawer.aggPendingAppend.push(item);
+    }
+    if (state.drawer.aggLogs.length > MAX_LOG_BUFFER) {
+      state.drawer.aggLogs.splice(0, state.drawer.aggLogs.length - MAX_LOG_BUFFER);
+    }
+    scheduleLogFlush(true);
+  }
+
   function restartWorkloadLogStream() {
     state.drawer.aggLogs = [];
     state.drawer.aggPendingLogs = [];
+    state.drawer.aggPendingAppend = [];
+    state.drawer.logSeq = 0;
     state.drawer.logError = '';
+    renderWorkloadLogLines();
     startWorkloadLogStream();
   }
 
@@ -1372,21 +1492,30 @@
     });
 
     es.addEventListener('log', (ev) => {
-      let entry = { pod: '', container: '', line: '' };
+      let incoming = [];
       try {
-        entry = JSON.parse(ev.data);
+        const parsed = JSON.parse(ev.data);
+        if (Array.isArray(parsed.entries)) {
+          incoming = parsed.entries;
+        } else {
+          incoming = [parsed];
+        }
       } catch {
-        entry.line = ev.data || '';
+        incoming = [{ pod: '', container: '', line: ev.data || '' }];
       }
+
       if (state.drawer.logPaused) {
-        state.drawer.aggPendingLogs.push(entry);
-        if (state.drawer.aggPendingLogs.length > 5000) state.drawer.aggPendingLogs.shift();
+        for (let i = 0; i < incoming.length; i++) {
+          state.drawer.aggPendingLogs.push(incoming[i]);
+        }
+        if (state.drawer.aggPendingLogs.length > MAX_LOG_BUFFER) {
+          state.drawer.aggPendingLogs.splice(0, state.drawer.aggPendingLogs.length - MAX_LOG_BUFFER);
+        }
         updateLogStatusBadge();
         return;
       }
-      state.drawer.aggLogs.push(entry);
-      if (state.drawer.aggLogs.length > 5000) state.drawer.aggLogs.shift();
-      renderWorkloadLogLines();
+
+      enqueueWorkloadEntries(incoming);
     });
 
     es.addEventListener('done', (ev) => {
@@ -1401,7 +1530,11 @@
       } catch {
         // ignore
       }
-      renderWorkloadLogLines();
+      if (state.drawer.aggPendingAppend.length > 0) {
+        flushWorkloadLogAppend();
+      } else if (state.drawer.aggLogs.length === 0 || state.drawer.logError) {
+        renderWorkloadLogLines();
+      }
     });
 
     es.addEventListener('error', (ev) => {
@@ -1423,9 +1556,51 @@
     });
   }
 
+  function workloadEntryMatches(m, q) {
+    if (!q) return true;
+    return (
+      (m.line || '').toLowerCase().includes(q) ||
+      (m.pod || '').toLowerCase().includes(q) ||
+      (m.container || '').toLowerCase().includes(q)
+    );
+  }
+
+  function flushWorkloadLogAppend() {
+    const term = document.getElementById('agg-log-terminal');
+    if (!term || state.drawer.aggPendingAppend.length === 0) return;
+
+    const batch = state.drawer.aggPendingAppend;
+    state.drawer.aggPendingAppend = [];
+    const q = state.drawer.logFilter.trim().toLowerCase();
+
+    const emptyEl = term.querySelector('.terminal-empty');
+    const frag = document.createDocumentFragment();
+    let added = 0;
+
+    for (let i = 0; i < batch.length; i++) {
+      const m = batch[i];
+      if (!workloadEntryMatches(m, q)) continue;
+      frag.appendChild(createLogLineNode(m.line || '', m.seq, m));
+      added++;
+    }
+
+    if (added > 0) {
+      if (emptyEl) emptyEl.remove();
+      term.appendChild(frag);
+      while (term.childElementCount > MAX_DOM_LOG_LINES) {
+        term.firstElementChild.remove();
+      }
+      if (state.drawer.logAutoScroll && !state.drawer.logPaused) {
+        term.scrollTop = term.scrollHeight;
+      }
+    }
+    updateLogCountLabel(state.drawer.aggLogs.length);
+  }
+
   function renderWorkloadLogLines() {
     const term = document.getElementById('agg-log-terminal');
     if (!term) return;
+    state.drawer.aggPendingAppend = [];
 
     if (state.drawer.logError) {
       term.innerHTML = `<div class="terminal-empty" style="color: var(--term-err)">${escapeHTML(state.drawer.logError)}</div>`;
@@ -1433,14 +1608,8 @@
     }
 
     const q = state.drawer.logFilter.trim().toLowerCase();
-    const filtered = q
-      ? state.drawer.aggLogs.filter(
-          (m) =>
-            (m.line || '').toLowerCase().includes(q) ||
-            (m.pod || '').toLowerCase().includes(q) ||
-            (m.container || '').toLowerCase().includes(q)
-        )
-      : state.drawer.aggLogs;
+    const filtered = q ? state.drawer.aggLogs.filter((m) => workloadEntryMatches(m, q)) : state.drawer.aggLogs;
+    updateLogCountLabel(state.drawer.aggLogs.length);
 
     if (filtered.length === 0) {
       term.innerHTML = `<div class="terminal-empty">${
@@ -1449,24 +1618,14 @@
       return;
     }
 
-    term.innerHTML = filtered
-      .map((m, idx) => {
-        const line = m.line || '';
-        const cls = /\b(ERROR|FATAL|PANIC|EXCEPTION)\b/i.test(line)
-          ? 'log-line-err'
-          : /\b(WARN|WARNING)\b/i.test(line)
-          ? 'log-line-warn'
-          : '';
-        const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(.*)$/);
-        const content = tsMatch
-          ? `<span class="log-ts">${escapeHTML(tsMatch[1])}</span><span>${escapeHTML(tsMatch[2])}</span>`
-          : escapeHTML(line);
-        const podBadge = m.pod
-          ? `<span class="pod-tag ${podColorClass(m.pod)}" title="${escapeHTML(m.pod)}${m.container ? '/' + escapeHTML(m.container) : ''}">${escapeHTML(m.pod)}${m.container ? '/' + escapeHTML(m.container) : ''}</span>`
-          : '';
-        return `<div class="code-line ${cls}"><span class="line-num">${idx + 1}</span><span class="line-content">${podBadge}${content}</span></div>`;
-      })
-      .join('');
+    const slice = filtered.length > MAX_DOM_LOG_LINES ? filtered.slice(-MAX_DOM_LOG_LINES) : filtered;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < slice.length; i++) {
+      const m = slice[i];
+      frag.appendChild(createLogLineNode(m.line || '', m.seq || i + 1, m));
+    }
+    term.textContent = '';
+    term.appendChild(frag);
 
     if (state.drawer.logAutoScroll && !state.drawer.logPaused) {
       term.scrollTop = term.scrollHeight;
@@ -1671,6 +1830,8 @@
     state.drawer.logAutoScroll = true;
     state.drawer.logs = [];
     state.drawer.pendingLogs = [];
+    state.drawer.logPendingAppend = [];
+    state.drawer.logSeq = 0;
     state.drawer.logError = '';
 
     renderLogsShell();
@@ -1681,6 +1842,14 @@
     if (state.drawer.logEventSource) {
       state.drawer.logEventSource.close();
       state.drawer.logEventSource = null;
+    }
+    if (state.drawer.logRenderRAF !== null) {
+      cancelAnimationFrame(state.drawer.logRenderRAF);
+      state.drawer.logRenderRAF = null;
+    }
+    if (state.drawer.logFilterTimer !== null) {
+      clearTimeout(state.drawer.logFilterTimer);
+      state.drawer.logFilterTimer = null;
     }
   }
 
@@ -1710,6 +1879,7 @@
           <label class="checkbox-inline"><input id="log-ts-chk" type="checkbox" ${state.drawer.logTimestamps ? 'checked' : ''} /> Timestamps</label>
         </div>
         <div class="drawer-toolbar-group">
+          <span id="log-count-label" class="muted-text mono">0 lines</span>
           <span id="log-status-badge" class="badge badge-neutral">Connecting...</span>
         </div>
       </div>
@@ -1726,6 +1896,8 @@
       </div>
       <div id="log-terminal" class="terminal-pane"></div>
     `;
+
+    attachSmartAutoScroll(document.getElementById('log-terminal'), 'log-autoscroll-chk');
 
     document.getElementById('log-container-select').addEventListener('change', (e) => {
       state.drawer.logContainer = e.target.value;
@@ -1749,40 +1921,64 @@
     });
     document.getElementById('log-filter-input').addEventListener('input', (e) => {
       state.drawer.logFilter = e.target.value;
-      renderLogLines();
+      clearTimeout(state.drawer.logFilterTimer);
+      state.drawer.logFilterTimer = setTimeout(() => {
+        renderLogLines();
+      }, 150);
     });
     document.getElementById('log-autoscroll-chk').addEventListener('change', (e) => {
       state.drawer.logAutoScroll = e.target.checked;
+      if (e.target.checked) {
+        const term = document.getElementById('log-terminal');
+        if (term) term.scrollTop = term.scrollHeight;
+      }
     });
     document.getElementById('log-pause-btn').addEventListener('click', () => {
       state.drawer.logPaused = !state.drawer.logPaused;
       if (!state.drawer.logPaused && state.drawer.pendingLogs.length > 0) {
-        state.drawer.logs.push(...state.drawer.pendingLogs);
-        if (state.drawer.logs.length > 5000) {
-          state.drawer.logs = state.drawer.logs.slice(-5000);
-        }
+        enqueuePodLogLines(state.drawer.pendingLogs);
         state.drawer.pendingLogs = [];
       }
       document.getElementById('log-pause-btn').textContent = state.drawer.logPaused ? 'Resume' : 'Pause';
       updateLogStatusBadge();
-      renderLogLines();
     });
     document.getElementById('log-clear-btn').addEventListener('click', () => {
       state.drawer.logs = [];
       state.drawer.pendingLogs = [];
+      state.drawer.logPendingAppend = [];
+      state.drawer.logSeq = 0;
       renderLogLines();
     });
     document.getElementById('log-dl-btn').addEventListener('click', () => {
-      downloadFile(`${state.drawer.name}-${state.drawer.logContainer || 'pod'}.log`, state.drawer.logs.join('\n'));
+      downloadFile(
+        `${state.drawer.name}-${state.drawer.logContainer || 'pod'}.log`,
+        state.drawer.logs.map((x) => x.line).join('\n')
+      );
     });
 
     renderLogLines();
   }
 
+  function enqueuePodLogLines(lines) {
+    for (let i = 0; i < lines.length; i++) {
+      state.drawer.logSeq++;
+      const item = { line: lines[i], seq: state.drawer.logSeq };
+      state.drawer.logs.push(item);
+      state.drawer.logPendingAppend.push(item);
+    }
+    if (state.drawer.logs.length > MAX_LOG_BUFFER) {
+      state.drawer.logs.splice(0, state.drawer.logs.length - MAX_LOG_BUFFER);
+    }
+    scheduleLogFlush(false);
+  }
+
   function restartLogStream() {
     state.drawer.logs = [];
     state.drawer.pendingLogs = [];
+    state.drawer.logPendingAppend = [];
+    state.drawer.logSeq = 0;
     state.drawer.logError = '';
+    renderLogLines();
     startLogStream();
   }
 
@@ -1806,31 +2002,39 @@
     state.drawer.logEventSource = es;
 
     es.addEventListener('log', (ev) => {
-      let line = '';
+      let incoming = [];
       try {
         const parsed = JSON.parse(ev.data);
-        line = parsed.line ?? '';
+        if (Array.isArray(parsed.lines)) {
+          incoming = parsed.lines;
+        } else {
+          incoming = [parsed.line ?? ''];
+        }
       } catch {
-        line = ev.data || '';
+        incoming = [ev.data || ''];
       }
+
       if (state.drawer.logPaused) {
-        state.drawer.pendingLogs.push(line);
-        if (state.drawer.pendingLogs.length > 5000) state.drawer.pendingLogs.shift();
+        for (let i = 0; i < incoming.length; i++) {
+          state.drawer.pendingLogs.push(incoming[i]);
+        }
+        if (state.drawer.pendingLogs.length > MAX_LOG_BUFFER) {
+          state.drawer.pendingLogs.splice(0, state.drawer.pendingLogs.length - MAX_LOG_BUFFER);
+        }
         updateLogStatusBadge();
         return;
       }
-      state.drawer.logs.push(line);
-      if (state.drawer.logs.length > 5000) {
-        state.drawer.logs.shift();
-      }
-      renderLogLines();
+
+      enqueuePodLogLines(incoming);
     });
 
     es.addEventListener('done', () => {
       state.drawer.logStatus = 'done';
       updateLogStatusBadge();
       closeLogStream();
-      if (state.drawer.logs.length === 0 && !state.drawer.logError) {
+      if (state.drawer.logPendingAppend.length > 0) {
+        flushPodLogAppend();
+      } else if (state.drawer.logs.length === 0 && !state.drawer.logError) {
         renderLogLines();
       }
     });
@@ -1893,9 +2097,42 @@
     }
   }
 
+  function flushPodLogAppend() {
+    const term = document.getElementById('log-terminal');
+    if (!term || state.drawer.logPendingAppend.length === 0) return;
+
+    const batch = state.drawer.logPendingAppend;
+    state.drawer.logPendingAppend = [];
+    const q = state.drawer.logFilter.trim().toLowerCase();
+
+    const emptyEl = term.querySelector('.terminal-empty');
+    const frag = document.createDocumentFragment();
+    let added = 0;
+
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      if (q && !item.line.toLowerCase().includes(q)) continue;
+      frag.appendChild(createLogLineNode(item.line, item.seq, null));
+      added++;
+    }
+
+    if (added > 0) {
+      if (emptyEl) emptyEl.remove();
+      term.appendChild(frag);
+      while (term.childElementCount > MAX_DOM_LOG_LINES) {
+        term.firstElementChild.remove();
+      }
+      if (state.drawer.logAutoScroll && !state.drawer.logPaused) {
+        term.scrollTop = term.scrollHeight;
+      }
+    }
+    updateLogCountLabel(state.drawer.logs.length);
+  }
+
   function renderLogLines() {
     const term = document.getElementById('log-terminal');
     if (!term) return;
+    state.drawer.logPendingAppend = [];
 
     if (state.drawer.logError) {
       term.innerHTML = `<div class="terminal-empty" style="color: var(--term-err)">${escapeHTML(state.drawer.logError)}</div>`;
@@ -1903,7 +2140,8 @@
     }
 
     const q = state.drawer.logFilter.trim().toLowerCase();
-    const filtered = q ? state.drawer.logs.filter((l) => l.toLowerCase().includes(q)) : state.drawer.logs;
+    const filtered = q ? state.drawer.logs.filter((x) => x.line.toLowerCase().includes(q)) : state.drawer.logs;
+    updateLogCountLabel(state.drawer.logs.length);
 
     if (filtered.length === 0) {
       term.innerHTML = `<div class="terminal-empty">${
@@ -1912,20 +2150,14 @@
       return;
     }
 
-    term.innerHTML = filtered
-      .map((line, idx) => {
-        const cls = /\b(ERROR|FATAL|PANIC|EXCEPTION)\b/i.test(line)
-          ? 'log-line-err'
-          : /\b(WARN|WARNING)\b/i.test(line)
-          ? 'log-line-warn'
-          : '';
-        const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(.*)$/);
-        const content = tsMatch
-          ? `<span class="log-ts">${escapeHTML(tsMatch[1])}</span><span>${escapeHTML(tsMatch[2])}</span>`
-          : escapeHTML(line);
-        return `<div class="code-line ${cls}"><span class="line-num">${idx + 1}</span><span class="line-content">${content}</span></div>`;
-      })
-      .join('');
+    const slice = filtered.length > MAX_DOM_LOG_LINES ? filtered.slice(-MAX_DOM_LOG_LINES) : filtered;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < slice.length; i++) {
+      const item = slice[i];
+      frag.appendChild(createLogLineNode(item.line, item.seq, null));
+    }
+    term.textContent = '';
+    term.appendChild(frag);
 
     if (state.drawer.logAutoScroll && !state.drawer.logPaused) {
       term.scrollTop = term.scrollHeight;
@@ -2932,8 +3164,12 @@
         const anyModalOpen =
           !el.confirmBackdrop.classList.contains('hidden') ||
           !el.scaleBackdrop.classList.contains('hidden') ||
-          !el.tokenBackdrop.classList.contains('hidden');
-        if (!anyModalOpen && !state.tokenExpiredMessage) {
+          !el.tokenBackdrop.classList.contains('hidden') ||
+          !el.diffBackdrop.classList.contains('hidden');
+        const streamingLogs =
+          state.drawer.open &&
+          (state.drawer.mode === 'logs' || state.drawer.mode === 'workload-logs');
+        if (!anyModalOpen && !streamingLogs && !state.tokenExpiredMessage) {
           loadResources(true);
         }
       }, state.autoRefreshSeconds * 1000);

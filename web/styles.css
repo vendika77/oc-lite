@@ -990,6 +990,8 @@ a:focus-visible {
   font-size: 12.5px;
   line-height: 1.55;
   padding: 12px 0;
+  will-change: scroll-position;
+  contain: strict;
 }
 
 .code-line {
@@ -997,6 +999,7 @@ a:focus-visible {
   padding: 0 16px;
   white-space: pre-wrap;
   word-break: break-word;
+  contain: layout style;
 }
 
 .code-line:hover {

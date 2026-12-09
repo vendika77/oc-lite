@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"oc-lite/internal/kube"
 )
@@ -348,24 +349,82 @@ func (s *Server) handleStreamPodLogs(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	// Allow up to 1MB per log line (for long JSON stack traces).
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	lineCh := make(chan string, 512)
+	errCh := make(chan error, 1)
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		writeSSEEvent(w, "log", map[string]string{"line": line})
+	go func() {
+		defer close(lineCh)
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := truncateLogLine(scanner.Text())
+			select {
+			case lineCh <- line:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			errCh <- scanErr
+		}
+	}()
+
+	const maxBatchSize = 64
+	batch := make([]string, 0, maxBatchSize)
+	flushTicker := time.NewTicker(40 * time.Millisecond)
+	defer flushTicker.Stop()
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
+
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if len(batch) == 1 {
+			writeSSEEvent(w, "log", map[string]string{"line": batch[0]})
+		} else {
+			writeSSEEvent(w, "log", map[string]any{"lines": batch})
+		}
 		if flusher != nil {
 			flusher.Flush()
+		}
+		batch = batch[:0]
+	}
+
+loop:
+	for {
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				flushBatch()
+				break loop
+			}
+			batch = append(batch, line)
+			if len(batch) >= maxBatchSize {
+				flushBatch()
+			}
+		case <-flushTicker.C:
+			flushBatch()
+		case <-pingTicker.C:
+			fmt.Fprint(w, ": ping\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-r.Context().Done():
+			return
 		}
 	}
 
-	if scanErr := scanner.Err(); scanErr != nil && r.Context().Err() == nil {
-		writeSSEEvent(w, "error", map[string]any{"message": scanErr.Error()})
-		if flusher != nil {
-			flusher.Flush()
+	select {
+	case scanErr := <-errCh:
+		if scanErr != nil && r.Context().Err() == nil {
+			writeSSEEvent(w, "error", map[string]any{"message": scanErr.Error()})
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
 		}
-		return
+	default:
 	}
 
 	if r.Context().Err() == nil {
@@ -374,6 +433,15 @@ func (s *Server) handleStreamPodLogs(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+const maxLogLineChars = 32 * 1024
+
+func truncateLogLine(line string) string {
+	if len(line) <= maxLogLineChars {
+		return line
+	}
+	return line[:maxLogLineChars] + " … [truncated]"
 }
 
 func writeSSEEvent(w io.Writer, event string, payload any) {

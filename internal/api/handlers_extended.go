@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"oc-lite/internal/kube"
 )
@@ -231,15 +232,16 @@ func (s *Server) handleStreamWorkloadLogs(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	type aggMsg struct {
-		Event   string
-		Payload any
+	type aggEntry struct {
+		Pod       string `json:"pod"`
+		Container string `json:"container"`
+		Line      string `json:"line"`
 	}
 
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	msgCh := make(chan aggMsg, 256)
+	entryCh := make(chan aggEntry, 512)
 	var wg sync.WaitGroup
 
 	for _, pod := range selected {
@@ -274,13 +276,10 @@ func (s *Server) handleStreamWorkloadLogs(w http.ResponseWriter, r *http.Request
 				if streamErr != nil {
 					if streamCtx.Err() == nil {
 						select {
-						case msgCh <- aggMsg{
-							Event: "log",
-							Payload: map[string]string{
-								"pod":       podName,
-								"container": containerName,
-								"line":      fmt.Sprintf("[stream warning] %v", streamErr),
-							},
+						case entryCh <- aggEntry{
+							Pod:       podName,
+							Container: containerName,
+							Line:      fmt.Sprintf("[stream warning] %v", streamErr),
 						}:
 						case <-streamCtx.Done():
 						}
@@ -293,13 +292,10 @@ func (s *Server) handleStreamWorkloadLogs(w http.ResponseWriter, r *http.Request
 				scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 				for scanner.Scan() {
 					select {
-					case msgCh <- aggMsg{
-						Event: "log",
-						Payload: map[string]string{
-							"pod":       podName,
-							"container": containerName,
-							"line":      scanner.Text(),
-						},
+					case entryCh <- aggEntry{
+						Pod:       podName,
+						Container: containerName,
+						Line:      truncateLogLine(scanner.Text()),
 					}:
 					case <-streamCtx.Done():
 						return
@@ -311,13 +307,52 @@ func (s *Server) handleStreamWorkloadLogs(w http.ResponseWriter, r *http.Request
 
 	go func() {
 		wg.Wait()
-		close(msgCh)
+		close(entryCh)
 	}()
 
-	for msg := range msgCh {
-		writeSSEEvent(w, msg.Event, msg.Payload)
+	const maxBatchSize = 64
+	batch := make([]aggEntry, 0, maxBatchSize)
+	flushTicker := time.NewTicker(40 * time.Millisecond)
+	defer flushTicker.Stop()
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
+
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if len(batch) == 1 {
+			writeSSEEvent(w, "log", batch[0])
+		} else {
+			writeSSEEvent(w, "log", map[string]any{"entries": batch})
+		}
 		if flusher != nil {
 			flusher.Flush()
+		}
+		batch = batch[:0]
+	}
+
+loop:
+	for {
+		select {
+		case entry, ok := <-entryCh:
+			if !ok {
+				flushBatch()
+				break loop
+			}
+			batch = append(batch, entry)
+			if len(batch) >= maxBatchSize {
+				flushBatch()
+			}
+		case <-flushTicker.C:
+			flushBatch()
+		case <-pingTicker.C:
+			fmt.Fprint(w, ": ping\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-r.Context().Done():
+			return
 		}
 	}
 
