@@ -68,7 +68,9 @@
       secretData: null,
       secretRevealAll: false,
       secretRevealedKeys: new Set(),
+      secretSearch: '',
       configMapData: null,
+      configMapSearch: '',
       podMeta: null,
       logContainer: '',
       logTailLines: 200,
@@ -1383,6 +1385,7 @@
     state.drawer.secretData = null;
     state.drawer.secretRevealAll = false;
     state.drawer.secretRevealedKeys = new Set();
+    state.drawer.secretSearch = '';
 
     el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="muted-text">Decoding Secret keys in memory...</p></div>`;
     try {
@@ -1390,22 +1393,87 @@
         `/api/secrets/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/decoded?context=${ctxParam()}`
       );
       state.drawer.secretData = data;
-      renderSecretInspector();
+      renderSecretShell();
+      renderSecretEntries();
     } catch (err) {
       handleAPIError(err);
       el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="form-error">${escapeHTML(err.message)}</p></div>`;
     }
   }
 
-  function renderSecretInspector() {
+  function renderSecretShell() {
     const data = state.drawer.secretData;
     if (!data) return;
+
+    el.drawerBody.innerHTML = `
+      <div class="drawer-toolbar">
+        <div class="drawer-toolbar-group">
+          <span class="badge badge-neutral mono">${escapeHTML(data.type || 'Opaque')}</span>
+          <span id="secret-count-label" class="muted-text"></span>
+          <input id="secret-search" type="search" placeholder="Filter keys..." value="${escapeHTML(state.drawer.secretSearch)}" />
+        </div>
+        <div class="drawer-toolbar-group">
+          <button id="secret-reveal-all-btn" class="btn btn-secondary btn-xs" type="button">${
+            state.drawer.secretRevealAll ? 'Mask All' : 'Reveal All'
+          }</button>
+        </div>
+      </div>
+      <div id="secret-scroll" class="inspector-scroll"></div>
+    `;
+
+    document.getElementById('secret-search').addEventListener('input', (e) => {
+      state.drawer.secretSearch = e.target.value;
+      renderSecretEntries();
+    });
+
+    document.getElementById('secret-reveal-all-btn').addEventListener('click', () => {
+      state.drawer.secretRevealAll = !state.drawer.secretRevealAll;
+      if (!state.drawer.secretRevealAll) {
+        state.drawer.secretRevealedKeys.clear();
+      }
+      document.getElementById('secret-reveal-all-btn').textContent = state.drawer.secretRevealAll
+        ? 'Mask All'
+        : 'Reveal All';
+      renderSecretEntries();
+    });
+  }
+
+  function renderSecretEntries() {
+    const data = state.drawer.secretData;
+    const scrollEl = document.getElementById('secret-scroll');
+    const countLabel = document.getElementById('secret-count-label');
+    if (!data || !scrollEl) return;
+
+    const prevScrollTop = scrollEl.scrollTop;
     const entries = data.entries || [];
     const allRevealed = state.drawer.secretRevealAll;
+    const q = state.drawer.secretSearch.trim().toLowerCase();
+
+    const filtered = q
+      ? entries.filter((entry) => {
+          if (entry.key.toLowerCase().includes(q)) return true;
+          const revealed = allRevealed || state.drawer.secretRevealedKeys.has(entry.key);
+          return revealed && !entry.isBinary && entry.value.toLowerCase().includes(q);
+        })
+      : entries;
+
+    if (countLabel) {
+      countLabel.textContent = q
+        ? `${filtered.length} of ${entries.length} keys`
+        : `${entries.length} ${entries.length === 1 ? 'key' : 'keys'}`;
+    }
+
+    const noticeHtml = `
+      <div class="secret-notice">
+        <span>Decoded from Base64 in memory and masked by default.</span>
+      </div>
+    `;
 
     const cardsHtml = entries.length === 0
       ? `<p class="muted-text">This Secret contains no data entries.</p>`
-      : entries
+      : filtered.length === 0
+      ? `<p class="muted-text">No Secret keys match "${escapeHTML(state.drawer.secretSearch)}".</p>`
+      : filtered
           .map((entry) => {
             const revealed = allRevealed || state.drawer.secretRevealedKeys.has(entry.key);
             return `<div class="kv-card">
@@ -1425,25 +1493,10 @@
           })
           .join('');
 
-    el.drawerBody.innerHTML = `
-      <div class="inspector-scroll">
-        <div class="secret-notice">
-          <span>Type: <strong class="mono">${escapeHTML(data.type)}</strong> · Decoded from Base64 in memory and masked by default.</span>
-          <button id="secret-reveal-all-btn" class="btn btn-secondary btn-xs" type="button">${allRevealed ? 'Mask All' : 'Reveal All'}</button>
-        </div>
-        ${cardsHtml}
-      </div>
-    `;
+    scrollEl.innerHTML = noticeHtml + cardsHtml;
+    scrollEl.scrollTop = prevScrollTop;
 
-    document.getElementById('secret-reveal-all-btn').addEventListener('click', () => {
-      state.drawer.secretRevealAll = !state.drawer.secretRevealAll;
-      if (!state.drawer.secretRevealAll) {
-        state.drawer.secretRevealedKeys.clear();
-      }
-      renderSecretInspector();
-    });
-
-    el.drawerBody.querySelectorAll('[data-secret-toggle]').forEach((btn) => {
+    scrollEl.querySelectorAll('[data-secret-toggle]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.getAttribute('data-secret-toggle');
         if (state.drawer.secretRevealedKeys.has(key)) {
@@ -1451,11 +1504,11 @@
         } else {
           state.drawer.secretRevealedKeys.add(key);
         }
-        renderSecretInspector();
+        renderSecretEntries();
       });
     });
 
-    el.drawerBody.querySelectorAll('[data-secret-copy]').forEach((btn) => {
+    scrollEl.querySelectorAll('[data-secret-copy]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.getAttribute('data-secret-copy');
         const entry = entries.find((e) => e.key === key);
@@ -1470,6 +1523,7 @@
   async function openConfigMapDrawer(namespace, name) {
     openDrawerBase('configmap', 'configmaps', namespace, name);
     state.drawer.configMapData = null;
+    state.drawer.configMapSearch = '';
     el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="muted-text">Loading ConfigMap entries...</p></div>`;
 
     try {
@@ -1477,34 +1531,89 @@
         `/api/configmaps/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/detail?context=${ctxParam()}`
       );
       state.drawer.configMapData = data;
-      const entries = data.entries || [];
-      el.drawerBody.innerHTML = `
-        <div class="inspector-scroll">
-          ${entries.length === 0 ? '<p class="muted-text">This ConfigMap has no entries.</p>' : entries.map((entry) => `
-            <div class="kv-card">
-              <div class="kv-card-header">
-                <span class="kv-key">${escapeHTML(entry.key)}</span>
-                <div class="kv-meta">
-                  <span class="badge badge-neutral">${entry.sizeBytes} B</span>
-                  <button class="btn btn-secondary btn-xs" type="button" data-cm-copy="${escapeHTML(entry.key)}">Copy</button>
-                </div>
-              </div>
-              <pre class="kv-value-wrap">${escapeHTML(entry.value)}</pre>
-            </div>
-          `).join('')}
-        </div>
-      `;
-      el.drawerBody.querySelectorAll('[data-cm-copy]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const k = btn.getAttribute('data-cm-copy');
-          const entry = entries.find((e) => e.key === k);
-          if (entry) copyToClipboard(entry.value, `Copied ${k}`);
-        });
-      });
+      renderConfigMapShell();
+      renderConfigMapEntries();
     } catch (err) {
       handleAPIError(err);
       el.drawerBody.innerHTML = `<div class="inspector-scroll"><p class="form-error">${escapeHTML(err.message)}</p></div>`;
     }
+  }
+
+  function renderConfigMapShell() {
+    const data = state.drawer.configMapData;
+    if (!data) return;
+
+    el.drawerBody.innerHTML = `
+      <div class="drawer-toolbar">
+        <div class="drawer-toolbar-group">
+          <span id="cm-count-label" class="muted-text"></span>
+          <input id="cm-search" type="search" placeholder="Filter keys or values..." value="${escapeHTML(state.drawer.configMapSearch)}" />
+        </div>
+      </div>
+      <div id="cm-scroll" class="inspector-scroll"></div>
+    `;
+
+    document.getElementById('cm-search').addEventListener('input', (e) => {
+      state.drawer.configMapSearch = e.target.value;
+      renderConfigMapEntries();
+    });
+  }
+
+  function renderConfigMapEntries() {
+    const data = state.drawer.configMapData;
+    const scrollEl = document.getElementById('cm-scroll');
+    const countLabel = document.getElementById('cm-count-label');
+    if (!data || !scrollEl) return;
+
+    const prevScrollTop = scrollEl.scrollTop;
+    const entries = data.entries || [];
+    const q = state.drawer.configMapSearch.trim().toLowerCase();
+
+    const filtered = q
+      ? entries.filter(
+          (entry) =>
+            entry.key.toLowerCase().includes(q) ||
+            (!entry.isBinary && entry.value.toLowerCase().includes(q))
+        )
+      : entries;
+
+    if (countLabel) {
+      countLabel.textContent = q
+        ? `${filtered.length} of ${entries.length} keys`
+        : `${entries.length} ${entries.length === 1 ? 'key' : 'keys'}`;
+    }
+
+    scrollEl.innerHTML =
+      entries.length === 0
+        ? '<p class="muted-text">This ConfigMap has no entries.</p>'
+        : filtered.length === 0
+        ? `<p class="muted-text">No ConfigMap keys match "${escapeHTML(state.drawer.configMapSearch)}".</p>`
+        : filtered
+            .map(
+              (entry) => `
+          <div class="kv-card">
+            <div class="kv-card-header">
+              <span class="kv-key">${escapeHTML(entry.key)}</span>
+              <div class="kv-meta">
+                <span class="badge badge-neutral">${entry.sizeBytes} B</span>
+                <button class="btn btn-secondary btn-xs" type="button" data-cm-copy="${escapeHTML(entry.key)}">Copy</button>
+              </div>
+            </div>
+            <pre class="kv-value-wrap">${escapeHTML(entry.value)}</pre>
+          </div>
+        `
+            )
+            .join('');
+
+    scrollEl.scrollTop = prevScrollTop;
+
+    scrollEl.querySelectorAll('[data-cm-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.getAttribute('data-cm-copy');
+        const entry = entries.find((e) => e.key === k);
+        if (entry) copyToClipboard(entry.value, `Copied ${k}`);
+      });
+    });
   }
 
   // --- Operational Action Modals ---

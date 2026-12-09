@@ -160,12 +160,22 @@ func newMockCluster(name, env, token string) *mockCluster {
 		}
 		c.resources["secrets"] = []map[string]any{
 			secretObj("payment-db-credentials", "payments-prod", "Opaque", map[string]string{
-				"DB_HOST":     b64("pg-payments-primary.internal.local"),
-				"DB_PORT":     b64("5432"),
-				"DB_NAME":     b64("payments_ledger"),
-				"DB_USER":     b64("svc_payments_prod"),
-				"DB_PASSWORD": b64("Jkt!Prod9928#LedgerSecret"),
-				"JDBC_URL":    b64("jdbc:postgresql://pg-payments-primary.internal.local:5432/payments_ledger?sslmode=require"),
+				"DB_HOST":                   b64("pg-payments-primary.internal.local"),
+				"DB_PORT":                   b64("5432"),
+				"DB_NAME":                   b64("payments_ledger"),
+				"DB_USER":                   b64("svc_payments_prod"),
+				"DB_PASSWORD":               b64("Jkt!Prod9928#LedgerSecret"),
+				"JDBC_URL":                  b64("jdbc:postgresql://pg-payments-primary.internal.local:5432/payments_ledger?sslmode=require"),
+				"DB_POOL_MAX":               b64("32"),
+				"DB_SSL_MODE":               b64("verify-full"),
+				"KAFKA_BOOTSTRAP_SERVERS":   b64("kafka-01.internal.local:9093,kafka-02.internal.local:9093"),
+				"KAFKA_USERNAME":            b64("svc_kafka_payments"),
+				"KAFKA_PASSWORD":            b64("Kfk#Prod8812$Stream"),
+				"REDIS_HOST":                b64("redis-session.payments-prod.svc.cluster.local"),
+				"REDIS_PASSWORD":            b64("Rds!Session4410#Prod"),
+				"SMTP_API_KEY":              b64("SG.demo-prod-smtp-key-99102"),
+				"WEBHOOK_SIGNING_SECRET":    b64("whsec_prod_77a8b9c0d1e2f3"),
+				"SETTLEMENT_ENCRYPTION_KEY": b64("aes256-gcm-prod-settlement-key-01"),
 			}, ts(-45*24*time.Hour), managedFields),
 			secretObj("gateway-tls-cert", "payments-prod", "kubernetes.io/tls", map[string]string{
 				"tls.crt": b64("-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJALDemoProdCert2026...\n-----END CERTIFICATE-----"),

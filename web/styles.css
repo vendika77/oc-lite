@@ -1040,6 +1040,7 @@ a:focus-visible {
 /* Secret & ConfigMap Inspector */
 .inspector-scroll {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 16px 18px;
   display: flex;
@@ -1048,6 +1049,7 @@ a:focus-visible {
 }
 
 .secret-notice {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1061,6 +1063,7 @@ a:focus-visible {
 }
 
 .kv-card {
+  flex-shrink: 0;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   background: var(--bg-surface);
@@ -1102,6 +1105,8 @@ a:focus-visible {
   word-break: break-all;
   color: var(--text-primary);
   background: var(--bg-surface);
+  max-height: 360px;
+  overflow: auto;
 }
 
 .kv-masked {
